@@ -544,19 +544,38 @@ static void present_tick(HWND h)
         VirtualProtect(slot, 4, old, &old);
         logf_("present: took over Blt of the game's surfaces (primary %08lx)", surf[0]);
     }
-    if (!g_pacing_done && P.dev) {
-        /* The game waits with Sleep() after each picture to hold 100 a second,
-           and lands on 90. Our Present waits for the screen instead, so switch
-           the game's wait off. Deluxe 1.01: app+0x5c8 = wait for vsync,
-           app+0x5c9 = do that wait with Sleep. Only when both read 1 as expected. */
-        BYTE b[2] = { 0, 0 }, zero = 0;
+    if (P.dev && cfg.vsync && g_pacing_done >= 0) {
+        /* Frame pacing. SexyAppBase (Deluxe 1.01):
+             app+0x344 mIsPhysWindowed, app+0x5b8 mVSyncUpdates,
+             app+0x5c8 mWaitForVSync  (registry "WaitForVSync", saved on exit),
+             app+0x5c9 mSoftVSyncWait (always 1).
+           In windowed mode with mWaitForVSync=1 and mSoftVSyncWait=1 the game
+           sleeps after drawing until 10 ms have passed (0x530eab). With
+           mWaitForVSync=0 its Process loop paces itself with Sleep(), one
+           picture per update, and lands on 90-100 frames/s. With
+           mWaitForVSync=1 and mSoftVSyncWait=0 it neither sleeps nor waits,
+           and our Present(1) sets the pace: measured 140 frames/s on 144 Hz
+           with the game clock still at 100.0 updates/s.
+           The game's screen-mode switch (0x405e70) sets mWaitForVSync to 0 in
+           windowed mode and the value is saved to the registry on exit, so it
+           differs between sessions: set both here, and again if the game
+           changes them back. Only when they hold 0/1 as expected. */
+        BYTE b[3] = { 0, 0, 0 }, want[2] = { 1, 0 };
         SIZE_T put;
-        g_pacing_done = 1;
-        if (cfg.vsync && rd(g_app + 0x5c8, b, 2) && b[0] == 1 && b[1] == 1 &&
-            WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_app + 0x5c9), &zero, 1, &put))
-            logf_("present: the game's own frame wait is off, the screen refresh sets the pace");
-        else
-            logf_("present: left the game's own frame wait alone (flags %d %d)", b[0], b[1]);
+        if (rd(g_app + 0x5c8, b, 2) && rd(g_app + 0x344, b + 2, 1) && b[2] == 1 && b[0] <= 1 && b[1] <= 1) {
+            if ((b[0] != 1 || b[1] != 0) &&
+                WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_app + 0x5c8), want, 2, &put)) {
+                logf_("present: the game's own frame wait is off, the screen refresh sets the pace "
+                      "(WaitForVSync was %d, SoftVSyncWait %d)", b[0], b[1]);
+                if (++g_pacing_done > 20) {
+                    logf_("present: the game keeps switching its frame wait back, giving up");
+                    g_pacing_done = -1;
+                }
+            }
+        } else if (!g_pacing_done) {
+            logf_("present: left the game's own frame wait alone (flags %d %d, windowed %d)", b[0], b[1], b[2]);
+            g_pacing_done = -1;
+        }
     }
     fit_window(h);
     GetClientRect(h, &cr);
