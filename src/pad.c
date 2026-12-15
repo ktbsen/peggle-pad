@@ -36,8 +36,20 @@
 
 /* ---------- log ---------- */
 
-static char g_dir[MAX_PATH];   /* folder of the host exe, with trailing \ */
+static HINSTANCE g_inst;       /* this DLL */
+static char g_dir[MAX_PATH];   /* folder this DLL is in (the game folder), with trailing \ */
 static FILE *g_log;
+
+static void open_log(const char *mode)
+{
+    char lp[MAX_PATH], *slash;
+    GetModuleFileNameA(g_inst, g_dir, MAX_PATH);
+    slash = strrchr(g_dir, '\\');
+    if (slash) slash[1] = 0;
+    lstrcpyA(lp, g_dir);
+    lstrcatA(lp, "peggle-pad.log");
+    g_log = fopen(lp, mode);
+}
 
 static void logf_(const char *fmt, ...)
 {
@@ -845,20 +857,12 @@ static DWORD WINAPI pad_thread(LPVOID unused)
     int auto_focus = 0;       /* 1 = focus was chosen for the player, not by them */
     DWORD nav_next = 0, slider_hold = 0;
     LARGE_INTEGER freq, last, now;
-    char path[MAX_PATH], *slash;
+    char path[MAX_PATH];
     (void)unused;
 
     GetModuleFileNameA(NULL, path, MAX_PATH);
-    lstrcpyA(g_dir, path);
-    slash = strrchr(g_dir, '\\');
-    if (slash) slash[1] = 0;
-    {
-        char lp[MAX_PATH];
-        lstrcpyA(lp, g_dir);
-        lstrcatA(lp, "peggle-pad.log");
-        g_log = fopen(lp, "w");
-    }
-    logf_("peggle-pad loaded in %s (pid %lu)", path, GetCurrentProcessId());
+    if (!g_log) open_log("a");
+    logf_("pad: running in %s (pid %lu)", path, GetCurrentProcessId());
 
     if (!load_xinput()) return 0;
     load_config();
@@ -1075,16 +1079,115 @@ static DWORD WINAPI pad_thread(LPVOID unused)
     return 0;
 }
 
+/* ---------- shell side: get this DLL into the game process ----------
+ *
+ * Peggle.exe (the DRM shell) loads us as wsock32.dll. The game itself runs
+ * as a child process, popcapgame1.exe. We load this same DLL into it, so
+ * that everything else runs inside the game.
+ */
+
+static DWORD find_game_child(void)
+{
+    DWORD self = GetCurrentProcessId(), pid = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32 pe;
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    pe.dwSize = sizeof pe;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (pe.th32ParentProcessID == self && !_strnicmp(pe.szExeFile, "popcapgame", 10)) pid = pe.th32ProcessID;
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+static BOOL CALLBACK has_window_cb(HWND h, LPARAM lp)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == ((DWORD*)lp)[0] && IsWindowVisible(h)) { ((DWORD*)lp)[1] = 1; return FALSE; }
+    return TRUE;
+}
+
+static int inject(DWORD pid)
+{
+    char path[MAX_PATH];
+    HANDLE p, t;
+    void *mem;
+    DWORD code = 0;
+    SIZE_T len, put = 0;
+    GetModuleFileNameA(g_inst, path, MAX_PATH);
+    len = strlen(path) + 1;
+    p = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                    PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+    if (!p) { logf_("shell: cannot open the game process (error %lu)", GetLastError()); return 0; }
+    mem = VirtualAllocEx(p, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem || !WriteProcessMemory(p, mem, path, len, &put)) {
+        logf_("shell: cannot write to the game process (error %lu)", GetLastError());
+        CloseHandle(p);
+        return 0;
+    }
+    /* kernel32 sits at the same address in both 32-bit processes */
+    t = CreateRemoteThread(p, NULL, 0,
+                           (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"),
+                           mem, 0, NULL);
+    if (!t) { logf_("shell: cannot start a thread in the game process (error %lu)", GetLastError()); CloseHandle(p); return 0; }
+    WaitForSingleObject(t, 10000);
+    GetExitCodeThread(t, &code);
+    CloseHandle(t);
+    VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+    CloseHandle(p);
+    logf_("shell: loaded %s into the game process %lu: %s", path, pid, code ? "ok" : "failed");
+    return code != 0;
+}
+
+static DWORD WINAPI shell_thread(LPVOID unused)
+{
+    char path[MAX_PATH];
+    DWORD start = GetTickCount();
+    (void)unused;
+    open_log("w");
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    logf_("peggle-pad loaded in the shell %s (pid %lu)", path, GetCurrentProcessId());
+    for (;;) {
+        DWORD q[2] = { find_game_child(), 0 };
+        if (q[0]) EnumWindows(has_window_cb, (LPARAM)q);
+        if (q[0] && q[1]) {
+            if (inject(q[0])) {
+                /* the game process writes the rest of the log */
+                if (g_log) { fclose(g_log); g_log = NULL; }
+                return 0;
+            }
+            break;
+        }
+        if (GetTickCount() - start > 120000) { logf_("shell: no game process appeared"); break; }
+        Sleep(50);
+    }
+    /* could not get in: drive the game from here instead, as before */
+    logf_("shell: falling back to running in the shell process");
+    return pad_thread(NULL);
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        char exe[MAX_PATH], name[64], *base;
+        HANDLE once;
         DisableThreadLibraryCalls(inst);
-        /* Under Wine the unpacked game may load this DLL too. Only the
-           first process (the shell) runs the pad thread. */
-        CreateMutexA(NULL, TRUE, "peggle-pad-single-instance");
-        if (GetLastError() != ERROR_ALREADY_EXISTS)
-            CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);
+        g_inst = inst;
+        /* one instance per process, however many times we get loaded */
+        wsprintfA(name, "peggle-pad-%lu", GetCurrentProcessId());
+        once = CreateMutexA(NULL, TRUE, name);
+        if (GetLastError() == ERROR_ALREADY_EXISTS) { if (once) CloseHandle(once); return TRUE; }
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        base = strrchr(exe, '\\');
+        base = base ? base + 1 : exe;
+        if (!_strnicmp(base, "popcapgame", 10))
+            CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);     /* inside the game */
+        else
+            CreateThread(NULL, 0, shell_thread, NULL, 0, NULL);   /* inside the DRM shell */
     }
     return TRUE;
 }
