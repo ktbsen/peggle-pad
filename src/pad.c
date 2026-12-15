@@ -152,6 +152,7 @@ static struct {
     double cursor_speed;       /* menu cursor px/sec at full tilt */
     int    move_real_cursor;   /* 1 = also SetCursorPos */
     int    stretch;            /* 1 = picture fills the window, 0 = keeps 4:3 */
+    int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
 } cfg;
 
 static void load_config(void)
@@ -178,7 +179,9 @@ static void load_config(void)
                   "MenuCursorSpeed=700\n"
                   "MoveRealCursor=1\n"
                   "; 0 = the picture keeps 4:3 inside the window, 1 = it is stretched to fill it\n"
-                  "Stretch=0\n", f);
+                  "Stretch=0\n"
+                  "; 1 = show the focus ring and button hints over the game, 0 = off\n"
+                  "Overlay=1\n", f);
             fclose(f);
         }
     }
@@ -197,6 +200,7 @@ static void load_config(void)
     cfg.cursor_speed     = RD("MenuCursorSpeed", "700");
     cfg.move_real_cursor = (int)RD("MoveRealCursor", "1");
     cfg.stretch          = (int)RD("Stretch", "0");
+    cfg.overlay          = (int)RD("Overlay", "1");
 #undef RD
     logf_("config: cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f realcursor=%d stretch=%d",
           cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone, cfg.move_real_cursor, cfg.stretch);
@@ -273,25 +277,244 @@ static HWND game_window(DWORD now_ms)
     return g_hwnd;
 }
 
+/* ---------- reading the game's own widgets ----------
+ *
+ * The game is built on PopCap's SexyApp framework. Its window stores the
+ * app object in GWL_USERDATA, the app points to a WidgetManager, and every
+ * widget has a std::list of children. We only read; nothing is written.
+ *
+ * WidgetContainer (MSVC 2005 build used by Peggle Deluxe 1.01):
+ *   +0x08 list head node, +0x0c child count, +0x14 parent,
+ *   +0x30 x, +0x34 y, +0x38 width, +0x3c height
+ * Widget:          +0x54 visible, +0x55 mouse visible, +0x56 disabled
+ * WidgetManager:   +0x10 points to itself, +0x88 focus widget,
+ *                  +0x94 modal widget, +0xbc mouse dest rect (0,0,800,600),
+ *                  +0xcc mouse source rect (where the picture is in the window)
+ */
+
+typedef struct { DWORD ptr; int x, y, w, h; int slider; char label[24]; } TARGET;
+#define MAX_TARGETS 64
+
+static HANDLE g_proc;
+static DWORD  g_proc_pid, g_wm;
+static TARGET g_targets[MAX_TARGETS];
+static int    g_ntargets;
+static int    g_gameplay;          /* 1 = the board has input, 0 = a menu */
+static int    g_ui_ok;             /* 1 = the widget tree could be read */
+static struct { int x, y, w, h, valid; } g_src;   /* picture rect in client coords */
+
+static int rd(DWORD addr, void *buf, SIZE_T n)
+{
+    SIZE_T got = 0;
+    if (!g_proc || addr < 0x10000) return 0;
+    return ReadProcessMemory(g_proc, (LPCVOID)(UINT_PTR)addr, buf, n, &got) && got == n;
+}
+
+#define CLS_BOARD  1
+#define CLS_SKIP   2   /* not something to put focus on */
+#define CLS_SLIDER 4   /* left/right changes its value (a double at +0x90) */
+#define CLS_BUTTON 8   /* has its label as a std::string at +0x90 */
+
+/* class of a widget from its MSVC RTTI name, cached per vtable */
+static int widget_class(DWORD widget)
+{
+    static struct { DWORD vt; int cls; } cache[64];
+    static int n;
+    DWORD vt = 0, col = 0, td = 0;
+    char name[64];
+    int cls = 0;
+    if (!rd(widget, &vt, 4)) return 0;
+    for (int i = 0; i < n; i++) if (cache[i].vt == vt) return cache[i].cls;
+    ZeroMemory(name, sizeof name);
+    if (rd(vt - 4, &col, 4) && rd(col + 12, &td, 4) && rd(td + 8, name, sizeof name - 1)) {
+        if (!strcmp(name, ".?AVBoard@Sexy@@")) cls = CLS_BOARD;
+        else if (strstr(name, "Slider")) cls = CLS_SLIDER;
+        else if (strstr(name, "Button")) cls = CLS_BUTTON;
+        else if (strstr(name, "Scrollbar") || strstr(name, "EditWidget")) cls = CLS_SKIP;
+        logf_("ui: class %s -> %d", name, cls);
+    }
+    if (n < 64) { cache[n].vt = vt; cache[n].cls = cls; n++; }
+    return cls;
+}
+
+static void collect(DWORD w, int ox, int oy, int depth, int in_modal, DWORD modal)
+{
+    BYTE d[0x60];
+    int x, y, wd, h, count;
+    DWORD head, node;
+    if (depth > 8 || !rd(w, d, sizeof d)) return;
+    if (!d[0x54]) return;                       /* not visible */
+    memcpy(&x, d + 0x30, 4); memcpy(&y, d + 0x34, 4);
+    memcpy(&wd, d + 0x38, 4); memcpy(&h, d + 0x3c, 4);
+    memcpy(&head, d + 0x08, 4); memcpy(&count, d + 0x0c, 4);
+    x += ox; y += oy;
+    if (count <= 0) {
+        int cx = x + wd / 2, cy = y + h / 2;
+        if (in_modal && d[0x55] && !d[0x56] && wd >= 8 && h >= 8 && !(wd >= 600 && h >= 450) &&
+            cx >= 0 && cy >= 0 && cx < cfg.game_w && cy < cfg.game_h &&
+            g_ntargets < MAX_TARGETS && w != modal && !(widget_class(w) & CLS_SKIP)) {
+            TARGET *t = &g_targets[g_ntargets++];
+            t->ptr = w; t->x = x; t->y = y; t->w = wd; t->h = h;
+            t->slider = (widget_class(w) & CLS_SLIDER) != 0;
+            t->label[0] = 0;
+            if (widget_class(w) & CLS_BUTTON) {
+                /* MSVC std::string: 16 bytes inline or a pointer, then length and capacity */
+                BYTE str[24];
+                DWORD len, cap, p;
+                if (rd(w + 0x90, str, sizeof str)) {
+                    memcpy(&len, str + 16, 4); memcpy(&cap, str + 20, 4);
+                    if (len > 0 && len <= cap && len < sizeof t->label) {
+                        if (cap < 16) memcpy(t->label, str, len);
+                        else { memcpy(&p, str, 4); if (!rd(p, t->label, len)) len = 0; }
+                        t->label[len] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (count > 200 || !rd(head, &node, 4)) return;
+    for (int i = 0; i < count && node != head; i++) {
+        DWORD nd[3];
+        if (!rd(node, nd, sizeof nd)) return;
+        collect(nd[2], x, y, depth + 1, in_modal, modal);
+        node = nd[0];
+    }
+}
+
+static void find_wm(HWND h)
+{
+    static DWORD buf[0x900 / 4];
+    DWORD app = (DWORD)GetWindowLongA(h, GWL_USERDATA);
+    g_wm = 0;
+    if (!rd(app, buf, sizeof buf)) { logf_("ui: cannot read the app object at %08lx", app); return; }
+    for (int i = 0; i < (int)(sizeof buf / 4); i++) {
+        DWORD p = buf[i], hdr[0x10];
+        if (p < 0x10000 || (p & 3) || !rd(p, hdr, sizeof hdr)) continue;
+        if (hdr[4] == p && hdr[14] == (DWORD)cfg.game_w && hdr[15] == (DWORD)cfg.game_h) {
+            g_wm = p;
+            logf_("ui: app=%08lx, widget manager at app+0x%x = %08lx", app, i * 4, p);
+            return;
+        }
+    }
+    logf_("ui: no widget manager found in the app object at %08lx", app);
+}
+
+/* Reads the current screen: gameplay or menu, and the menu's buttons. */
+static void scan_ui(HWND h)
+{
+    static DWORD tried_pid;
+    DWORD pid = 0, wm[0x100 / 4], focus, modal, head, node;
+    int count, prev_gameplay = g_gameplay, prev_n = g_ntargets, prev_ok = g_ui_ok;
+
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != g_proc_pid) {
+        if (g_proc) CloseHandle(g_proc);
+        g_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        g_proc_pid = pid; g_wm = 0; tried_pid = 0;
+        if (!g_proc) logf_("ui: cannot open the game process %lu (error %lu)", pid, GetLastError());
+    }
+    if (!g_wm && tried_pid != pid) { tried_pid = pid; find_wm(h); }
+
+    g_ui_ok = 0; g_ntargets = 0; g_src.valid = 0;
+    if (g_wm && rd(g_wm, wm, sizeof wm)) {
+        g_ui_ok = 1;
+        focus = wm[0x88 / 4]; modal = wm[0x94 / 4];
+        if (wm[0xbc / 4] == 0 && wm[0xc0 / 4] == 0 && wm[0xc4 / 4] == (DWORD)cfg.game_w &&
+            wm[0xc8 / 4] == (DWORD)cfg.game_h && (int)wm[0xd4 / 4] > 0 && (int)wm[0xd8 / 4] > 0) {
+            g_src.x = wm[0xcc / 4]; g_src.y = wm[0xd0 / 4];
+            g_src.w = wm[0xd4 / 4]; g_src.h = wm[0xd8 / 4];
+            g_src.valid = 1;
+        }
+        g_gameplay = !modal && focus && (widget_class(focus) & CLS_BOARD);
+        {
+            head = wm[0x08 / 4]; count = (int)wm[0x0c / 4];
+            if (count > 0 && count <= 200 && rd(head, &node, 4)) {
+                /* A dialog's buttons are separate top-level widgets that come
+                   after the dialog in the list, so with a dialog up only it
+                   and what lies above it can take focus. */
+                int above = !modal;
+                for (int i = 0; i < count && node != head; i++) {
+                    DWORD nd[3];
+                    if (!rd(node, nd, sizeof nd)) break;
+                    if (nd[2] == modal) above = 1;
+                    collect(nd[2], 0, 0, 0, above, modal);
+                    node = nd[0];
+                }
+            }
+        }
+    } else {
+        g_gameplay = 1;   /* cannot see the menus: behave like stage 1 */
+    }
+    if (g_gameplay != prev_gameplay || g_ntargets != prev_n || g_ui_ok != prev_ok)
+        logf_("ui: %s, %d buttons%s", g_gameplay ? "gameplay" : "menu", g_ntargets,
+              g_ui_ok ? "" : " (widget tree not readable)");
+}
+
+/* Best button in direction (dx,dy) from the rect (ox,oy,ow,oh); -1 if none.
+   Buttons that line up with the rect win over closer ones off to the side. */
+static int pick_dir(double ox, double oy, double ow, double oh, int dx, int dy, DWORD skip)
+{
+    int best = -1;
+    double best_score = 1e18;
+    double pcx = ox + ow / 2, pcy = oy + oh / 2;
+    for (int i = 0; i < g_ntargets; i++) {
+        TARGET *t = &g_targets[i];
+        double cx = t->x + t->w / 2.0, cy = t->y + t->h / 2.0;
+        double along = (cx - pcx) * dx + (cy - pcy) * dy;
+        double gap, off, score;
+        if (t->ptr == skip || along < 4) continue;
+        if (dx) { gap = fmax(0, fmax(t->y - (oy + oh), oy - (t->y + t->h))); off = fabs(cy - pcy); }
+        else    { gap = fmax(0, fmax(t->x - (ox + ow), ox - (t->x + t->w))); off = fabs(cx - pcx); }
+        score = along + gap * 3 + off * 0.3;
+        if (score < best_score) { best_score = score; best = i; }
+    }
+    return best;
+}
+
+/* The button with one of the given labels (first label wins); NULL if none. */
+static TARGET *find_label(const char *const *labels)
+{
+    for (; *labels; labels++)
+        for (int i = 0; i < g_ntargets; i++)
+            if (!lstrcmpiA(g_targets[i].label, *labels)) return &g_targets[i];
+    return NULL;
+}
+
+static const char *const back_labels[] = { "Back", "Cancel", "No", "Done", "Close", "Resume", "Continue", "OK", NULL };
+static const char *const menu_labels[] = { "Menu", NULL };
+
 /* ---------- synthetic mouse ---------- */
 
 static double g_cx = 400, g_cy = 300;   /* cursor in game coords */
 static int g_lbutton, g_rbutton;
 
+/* picture rect inside the game window, in client coords */
+static void picture_rect(HWND h, double *ox, double *oy, double *sx, double *sy)
+{
+    RECT r;
+    if (g_src.valid) {   /* the game's own numbers */
+        *ox = g_src.x; *oy = g_src.y;
+        *sx = (double)g_src.w / cfg.game_w; *sy = (double)g_src.h / cfg.game_h;
+        return;
+    }
+    GetClientRect(h, &r);
+    *ox = *oy = 0;
+    *sx = (double)r.right / cfg.game_w;
+    *sy = (double)r.bottom / cfg.game_h;
+    if (!cfg.stretch) {
+        if (*sx > *sy) { *ox = (r.right - cfg.game_w * *sy) / 2; *sx = *sy; }
+        else           { *oy = (r.bottom - cfg.game_h * *sx) / 2; *sy = *sx; }
+    }
+}
+
 /* game coords (800x600) -> client coords of the game window */
 static void game_to_client(HWND h, int *x, int *y)
 {
-    RECT r;
-    double sx, sy, ox = 0, oy = 0;
-    GetClientRect(h, &r);
-    sx = (double)r.right / cfg.game_w;
-    sy = (double)r.bottom / cfg.game_h;
-    if (!cfg.stretch) {
-        if (sx > sy) { ox = (r.right - cfg.game_w * sy) / 2; sx = sy; }
-        else         { oy = (r.bottom - cfg.game_h * sx) / 2; sy = sx; }
-    }
-    *x = (int)(ox + g_cx * sx + 0.5);
-    *y = (int)(oy + g_cy * sy + 0.5);
+    double ox, oy, sx, sy;
+    picture_rect(h, &ox, &oy, &sx, &sy);
+    *x = (int)(ox + (g_cx + 0.5) * sx);
+    *y = (int)(oy + (g_cy + 0.5) * sy);
 }
 
 static void send_mouse(HWND h, UINT msg)
@@ -313,6 +536,190 @@ static void send_key(HWND h, WORD vk, int down)
     PostMessageA(h, down ? WM_KEYDOWN : WM_KEYUP, vk, lp);
 }
 
+/* ---------- overlay: focus ring and button hints ----------
+ *
+ * A click-through, always-on-top window over the game. It is only shown
+ * while the game is the active window.
+ */
+
+static CRITICAL_SECTION g_ov_lock;
+static struct {
+    HWND game;
+    int  gameplay;
+    int  has_back;             /* 1 = B has a button to press on this screen */
+    int  ring;                 /* 1 = draw a ring around rx,ry,rw,rh (game coords) */
+    int  rx, ry, rw, rh;
+    double ox, oy, sx, sy;     /* picture rect in client coords */
+} g_ov, g_ov_drawn;
+
+static void fill_circle(HDC dc, int cx, int cy, int r, COLORREF c)
+{
+    HBRUSH b = CreateSolidBrush(c);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b);
+}
+
+static void fill_round(HDC dc, int x, int y, int w, int h, int rad, COLORREF c)
+{
+    HBRUSH b = CreateSolidBrush(c);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, x, y, x + w + 1, y + h + 1, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b);
+}
+
+typedef struct { const char *glyph; COLORREF color; const char *text; } HINT;
+
+static void draw_hints(HDC dc, const HINT *hints, int n, int left, int bottom, double u)
+{
+    int row = (int)(30 * u), pad = (int)(8 * u), gw = (int)(44 * u), r = (int)(11 * u);
+    int panel_w = (int)(128 * u), panel_h = n * row + pad * 2;
+    int x = left, y = bottom - panel_h;
+    HFONT f_text = CreateFontA(-(int)(15 * u), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               ANTIALIASED_QUALITY, 0, "Segoe UI");
+    HFONT f_glyph = CreateFontA(-(int)(12 * u), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                ANTIALIASED_QUALITY, 0, "Segoe UI");
+    HGDIOBJ of;
+    fill_round(dc, x, y, panel_w, panel_h, (int)(14 * u), RGB(24, 26, 34));
+    SetBkMode(dc, TRANSPARENT);
+    of = SelectObject(dc, f_glyph);
+    for (int i = 0; i < n; i++) {
+        int cy = y + pad + i * row + row / 2, cx = x + pad + gw / 2;
+        RECT gr = { x + pad, cy - r, x + pad + gw, cy + r };
+        RECT tr = { x + pad + gw + (int)(6 * u), cy - row / 2, x + panel_w, cy + row / 2 };
+        if (strlen(hints[i].glyph) == 1) {
+            fill_circle(dc, cx, cy, r, hints[i].color);
+            SetTextColor(dc, RGB(16, 16, 20));
+        } else {
+            fill_round(dc, gr.left, gr.top, gw, 2 * r, r, hints[i].color);
+            SetTextColor(dc, RGB(16, 16, 20));
+        }
+        SelectObject(dc, f_glyph);
+        DrawTextA(dc, hints[i].glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, f_text);
+        SetTextColor(dc, RGB(245, 245, 245));
+        DrawTextA(dc, hints[i].text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, of);
+    DeleteObject(f_text); DeleteObject(f_glyph);
+}
+
+#define OV_KEY RGB(255, 0, 254)
+
+static void overlay_paint(HWND w)
+{
+    static const HINT menu_hints[] = {
+        { "\xd7", RGB(200, 200, 205), "Flytt" },          /* x-like cross for the D-pad */
+        { "A", RGB(120, 200, 60),  "Velg" },
+        { "B", RGB(230, 70, 60),   "Tilbake" },
+    };
+    static const HINT game_hints[] = {
+        { "L", RGB(200, 200, 205), "Sikt" },
+        { "A", RGB(120, 200, 60),  "Skyt" },
+        { "X", RGB(70, 140, 235),  "Hurtig" },
+        { "LT", RGB(200, 200, 205), "Finsikt" },
+        { "START", RGB(200, 200, 205), "Pause" },
+    };
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(w, &ps);
+    RECT cr;
+    HBRUSH key = CreateSolidBrush(OV_KEY);
+    double u;
+    GetClientRect(w, &cr);
+    FillRect(dc, &cr, key);
+    DeleteObject(key);
+
+    if (g_ov_drawn.ring) {
+        int m = (int)(4 * g_ov_drawn.sx);
+        int x0 = (int)(g_ov_drawn.ox + g_ov_drawn.rx * g_ov_drawn.sx) - m;
+        int y0 = (int)(g_ov_drawn.oy + g_ov_drawn.ry * g_ov_drawn.sy) - m;
+        int x1 = (int)(g_ov_drawn.ox + (g_ov_drawn.rx + g_ov_drawn.rw) * g_ov_drawn.sx) + m;
+        int y1 = (int)(g_ov_drawn.oy + (g_ov_drawn.ry + g_ov_drawn.rh) * g_ov_drawn.sy) + m;
+        int t = (int)(3 * g_ov_drawn.sx + 0.5), rad = (int)(18 * g_ov_drawn.sx);
+        HPEN dark = CreatePen(PS_SOLID, t + 4, RGB(20, 20, 30));
+        HPEN lite = CreatePen(PS_SOLID, t, RGB(255, 235, 60));
+        HGDIOBJ op = SelectObject(dc, dark), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, x0, y0, x1, y1, rad, rad);
+        SelectObject(dc, lite);
+        RoundRect(dc, x0, y0, x1, y1, rad, rad);
+        SelectObject(dc, op); SelectObject(dc, ob);
+        DeleteObject(dark); DeleteObject(lite);
+    }
+
+    /* hints go in the black bar left of the picture, when there is one */
+    u = g_ov_drawn.sy;
+    if (g_ov_drawn.ox < 136 * u) u = g_ov_drawn.ox / 136.0;
+    if (u >= 0.8) {
+        int margin = (int)(4 * u);
+        int left = (int)g_ov_drawn.ox - (int)(128 * u) - margin;
+        int bottom = (int)(g_ov_drawn.oy + cfg.game_h * g_ov_drawn.sy) - margin;
+        if (g_ov_drawn.gameplay) draw_hints(dc, game_hints, 5, left, bottom, u);
+        else                     draw_hints(dc, menu_hints, g_ov_drawn.has_back ? 3 : 2, left, bottom, u);
+    }
+    EndPaint(w, &ps);
+}
+
+static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_PAINT) { overlay_paint(w); return 0; }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_TIMER) {
+        RECT cr;
+        POINT p = { 0, 0 };
+        int show;
+        EnterCriticalSection(&g_ov_lock);
+        show = g_ov.game && IsWindow(g_ov.game) &&
+               (cfg.overlay == 2 || GetForegroundWindow() == g_ov.game);
+        if (show && memcmp(&g_ov, &g_ov_drawn, sizeof g_ov)) {
+            g_ov_drawn = g_ov;
+            InvalidateRect(w, NULL, FALSE);
+        }
+        LeaveCriticalSection(&g_ov_lock);
+        if (!show) {
+            if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
+            return 0;
+        }
+        GetClientRect(g_ov_drawn.game, &cr);
+        ClientToScreen(g_ov_drawn.game, &p);
+        SetWindowPos(w, HWND_TOPMOST, p.x, p.y, cr.right, cr.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return 0;
+    }
+    return DefWindowProcA(w, msg, wp, lp);
+}
+
+static DWORD WINAPI overlay_thread(LPVOID unused)
+{
+    WNDCLASSA wc;
+    HWND w;
+    MSG msg;
+    (void)unused;
+    ZeroMemory(&wc, sizeof wc);
+    wc.lpfnWndProc = overlay_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "PegglePadOverlay";
+    RegisterClassA(&wc);
+    w = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        "PegglePadOverlay", "", WS_POPUP, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    if (!w) { logf_("overlay: could not create the window (error %lu)", GetLastError()); return 0; }
+    SetLayeredWindowAttributes(w, OV_KEY, 0, LWA_COLORKEY);
+    SetTimer(w, 1, 33, NULL);
+    logf_("overlay: ready");
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    return 0;
+}
+
+static void overlay_update(HWND h, const TARGET *focus)
+{
+    EnterCriticalSection(&g_ov_lock);
+    ZeroMemory(&g_ov, sizeof g_ov);   /* also clears padding, the struct is compared with memcmp */
+    g_ov.game = h;
+    g_ov.gameplay = g_gameplay;
+    g_ov.has_back = find_label(back_labels) != NULL;
+    if (focus) { g_ov.ring = 1; g_ov.rx = focus->x; g_ov.ry = focus->y; g_ov.rw = focus->w; g_ov.rh = focus->h; }
+    picture_rect(h, &g_ov.ox, &g_ov.oy, &g_ov.sx, &g_ov.sy);
+    LeaveCriticalSection(&g_ov_lock);
+}
+
 /* ---------- main input loop ---------- */
 
 static double stick(SHORT x, SHORT y, double *ox, double *oy)
@@ -332,14 +739,26 @@ static void clamp_cursor(void)
     if (g_cy > cfg.game_h - 1) g_cy = cfg.game_h - 1;
 }
 
+static TARGET *find_target(DWORD ptr)
+{
+    if (!ptr) return NULL;
+    for (int i = 0; i < g_ntargets; i++) if (g_targets[i].ptr == ptr) return &g_targets[i];
+    return NULL;
+}
+
 static DWORD WINAPI pad_thread(LPVOID unused)
 {
     PAD_STATE st;
     WORD prev = 0;
     double aim_deg = 0;   /* 0 = straight down, positive = to the right */
-    int aim_active = 0, prev_step = 0;
+    int aim_active = 0, prev_step = 0, was_gameplay = -1;
     double step_held = 0;
-    DWORD next_aim_log = 0;
+    DWORD next_aim_log = 0, next_scan = 0;
+    DWORD focus = 0;          /* widget the menu focus is on, 0 = none */
+    int free_cursor = 0;      /* 1 = the right stick moved the cursor away */
+    int nav_dir = 0;          /* held menu direction: 1 up 2 down 3 left 4 right */
+    int auto_focus = 0;       /* 1 = focus was chosen for the player, not by them */
+    DWORD nav_next = 0, slider_hold = 0;
     LARGE_INTEGER freq, last, now;
     char path[MAX_PATH], *slash;
     (void)unused;
@@ -358,6 +777,8 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
     if (!load_xinput()) return 0;
     load_config();
+    InitializeCriticalSection(&g_ov_lock);
+    if (cfg.overlay) CreateThread(NULL, 0, overlay_thread, NULL, 0, NULL);
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&last);
 
@@ -365,7 +786,8 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         HWND h;
         double dt, lx, ly, rx, ry, lmag, rmag;
         WORD b, pressed, released;
-        int moved = 0;
+        int moved = 0, have_pad;
+        TARGET *ft;
         DWORD ms;
 
         Sleep(4);
@@ -375,8 +797,47 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         ms = GetTickCount();
 
         h = game_window(ms);
-        if (!read_pad(&st, ms)) { prev = 0; continue; }
+        have_pad = read_pad(&st, ms);
         if (!h) { prev = 0; continue; }
+
+        if ((int)(ms - next_scan) >= 0) {
+            next_scan = ms + 50;
+            scan_ui(h);
+            if (g_gameplay != was_gameplay) {
+                was_gameplay = g_gameplay;
+                focus = 0; free_cursor = 0; nav_dir = 0; auto_focus = 0;
+                if (g_gameplay) {
+                    /* put the pointer back on the aim line, so that A shoots
+                       instead of clicking whatever the menu left it on */
+                    double a = aim_deg * PI / 180.0;
+                    g_cx = cfg.cannon_x + sin(a) * cfg.radius;
+                    g_cy = cfg.cannon_y + cos(a) * cfg.radius;
+                    aim_active = 1;
+                    if (have_pad) send_mouse(h, WM_MOUSEMOVE);
+                }
+            }
+            if (!g_gameplay && have_pad) {
+                ft = find_target(focus);
+                if (g_ntargets > 0 && !free_cursor && (!ft || (auto_focus && ft != &g_targets[0]))) {
+                    /* new screen: start on its first button. Screens build up
+                       over a few frames, so follow along until the player moves. */
+                    ft = &g_targets[0];
+                    focus = ft->ptr;
+                    auto_focus = 1;
+                }
+                if (ft && !free_cursor && (int)(ms - slider_hold) >= 0) {
+                    /* keep the pointer on the button, also while it slides in */
+                    double cx = ft->x + ft->w / 2.0, cy = ft->y + ft->h / 2.0;
+                    if (fabs(cx - g_cx) > 0.5 || fabs(cy - g_cy) > 0.5) {
+                        g_cx = cx; g_cy = cy;
+                        send_mouse(h, WM_MOUSEMOVE);
+                    }
+                }
+            }
+            ft = (!g_gameplay && !free_cursor) ? find_target(focus) : NULL;
+            overlay_update(have_pad ? h : NULL, ft);
+        }
+        if (!have_pad) { prev = 0; continue; }
 
         b = st.Gamepad.wButtons;
         pressed = b & ~prev;
@@ -386,17 +847,63 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
         lmag = stick(st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, &lx, &ly);
         rmag = stick(st.Gamepad.sThumbRX, st.Gamepad.sThumbRY, &rx, &ry);
-        (void)ly; (void)lmag;
+        (void)lmag;
 
         if (rmag > cfg.deadzone) {
-            /* right stick: free cursor, for menus until they get their own
-               button-to-button navigation */
+            /* right stick: free cursor, for the few things that are not buttons */
             double k = (rmag - cfg.deadzone) / (1 - cfg.deadzone);
             g_cx += rx / rmag * k * k * cfg.cursor_speed * dt;
             g_cy -= ry / rmag * k * k * cfg.cursor_speed * dt;
             clamp_cursor();
             aim_active = 0;
+            free_cursor = 1;
             moved = 1;
+        } else if (!g_gameplay) {
+            /* menu: D-pad or left stick jumps from button to button */
+            int dir = 0;
+            if (b & BTN_DPAD_UP) dir = 1;
+            else if (b & BTN_DPAD_DOWN) dir = 2;
+            else if (b & BTN_DPAD_LEFT) dir = 3;
+            else if (b & BTN_DPAD_RIGHT) dir = 4;
+            else if (fabs(lx) > 0.6 || fabs(ly) > 0.6)
+                dir = fabs(ly) >= fabs(lx) ? (ly > 0 ? 1 : 2) : (lx < 0 ? 3 : 4);
+
+            if (dir && (dir != nav_dir || (int)(ms - nav_next) >= 0)) {
+                static const int dxs[] = { 0, 0, 0, -1, 1 }, dys[] = { 0, -1, 1, 0, 0 };
+                TARGET *cur = free_cursor ? NULL : find_target(focus);
+                int i = -1;
+                nav_next = ms + (dir != nav_dir ? 380 : 170);
+                auto_focus = 0;
+                if (cur && cur->slider && dir >= 3) {
+                    /* slider: left/right changes the value by clicking on the track */
+                    double v = 0, thumb = cur->h * 0.8;
+                    if (rd(cur->ptr + 0x90, &v, sizeof v) && v >= 0 && v <= 1) {
+                        v += dir == 4 ? 0.1 : -0.1;
+                        if (v < 0) v = 0;
+                        if (v > 1) v = 1;
+                        g_cx = cur->x + thumb / 2 + v * (cur->w - thumb);
+                        g_cy = cur->y + cur->h / 2.0;
+                        send_mouse(h, WM_MOUSEMOVE);
+                        g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN);
+                        g_lbutton = 0; send_mouse(h, WM_LBUTTONUP);
+                        g_cx = cur->x + cur->w / 2.0;
+                        slider_hold = ms + 150;   /* let the click land before the pointer goes back */
+                    }
+                } else if (cur) {
+                    i = pick_dir(cur->x, cur->y, cur->w, cur->h, dxs[dir], dys[dir], cur->ptr);
+                } else {
+                    i = pick_dir(g_cx, g_cy, 0, 0, dxs[dir], dys[dir], 0);
+                }
+                if (i >= 0) {
+                    focus = g_targets[i].ptr;
+                    free_cursor = 0;
+                    g_cx = g_targets[i].x + g_targets[i].w / 2.0;
+                    g_cy = g_targets[i].y + g_targets[i].h / 2.0;
+                    moved = 1;
+                    next_scan = ms;   /* move the ring right away */
+                }
+            }
+            nav_dir = dir;
         } else {
             /* Xbox 360 scheme: left stick turns the cannon, a held trigger
                slows it down, LB/RB and D-pad left/right move in tiny steps. */
@@ -431,6 +938,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                 a = aim_deg * PI / 180.0;
                 g_cx = cfg.cannon_x + sin(a) * cfg.radius;
                 g_cy = cfg.cannon_y + cos(a) * cfg.radius;
+                free_cursor = 0;
                 moved = 1;
             }
         }
@@ -441,7 +949,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                 int x, y;
                 game_to_client(h, &x, &y);
                 logf_("move: %s game=(%.0f,%.0f) client=(%d,%d) foreground=%d",
-                      aim_active ? "aim" : "cursor", g_cx, g_cy, x, y,
+                      g_gameplay ? (aim_active ? "aim" : "cursor") : "menu", g_cx, g_cy, x, y,
                       GetForegroundWindow() == h);
                 next_aim_log = ms + 1000;
             }
@@ -451,8 +959,25 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         if (released & BTN_A) { g_lbutton = 0; send_mouse(h, WM_LBUTTONUP); }
         if (pressed & BTN_X)  { g_rbutton = 1; send_mouse(h, WM_RBUTTONDOWN); }
         if (released & BTN_X) { g_rbutton = 0; send_mouse(h, WM_RBUTTONUP); }
-        if (pressed & (BTN_B | BTN_START))  send_key(h, VK_ESCAPE, 1);
-        if (released & (BTN_B | BTN_START)) send_key(h, VK_ESCAPE, 0);
+        /* B = the screen's own back button. Start = the Menu button while
+           playing, otherwise the same as B. */
+        if (pressed & (BTN_B | BTN_START)) {
+            TARGET *t = NULL;
+            if (g_gameplay) { if (pressed & BTN_START) t = find_label(menu_labels); }
+            else t = find_label(back_labels);
+            if (t) {
+                double sx = g_cx, sy = g_cy;
+                logf_("pad: pressing the '%s' button", t->label);
+                g_cx = t->x + t->w / 2.0; g_cy = t->y + t->h / 2.0;
+                send_mouse(h, WM_MOUSEMOVE);
+                g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN);
+                g_lbutton = 0; send_mouse(h, WM_LBUTTONUP);
+                if (g_gameplay) { g_cx = sx; g_cy = sy; }
+            } else if (!g_gameplay) {
+                send_key(h, VK_ESCAPE, 1);
+                send_key(h, VK_ESCAPE, 0);
+            }
+        }
     }
     return 0;
 }

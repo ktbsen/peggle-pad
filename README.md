@@ -6,10 +6,24 @@ Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres
 ## Status
 
 - **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
-- **Nivå 2, menynavigasjon** fra knapp til knapp: ikke startet. Inntil videre brukes høyre stikk som peker.
-- **Nivå 3, Xbox-utseende** med knappeikoner og uten peker: ikke startet.
+- **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen og i dialoger. Ikke alle skjermer er gått gjennom.
+- **Overlegg:** gul ramme rundt valgt knapp, og knappehint i den svarte stripen til venstre for bildet (fullskjerm).
+- **Nivå 3, Xbox-utseende** med egne bilder i spillet og uten peker: ikke startet.
 
-## Kontroller (nivå 1)
+## Kontroller
+
+DLL-en ser selv om du er i en meny eller i et brett.
+
+### I menyer
+
+| Knapp | Gjør |
+|---|---|
+| Styrekors eller venstre stikk | Hopper fra knapp til knapp. På en glidebryter endrer venstre/høyre verdien. |
+| A | Velg |
+| B | Tilbake (trykker skjermens egen Back/Cancel/Done-knapp) |
+| Høyre stikk | Fri peker, for det som ikke er knapper |
+
+### I et brett
 
 Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbox, som bruker samme oppsett).
 
@@ -20,8 +34,8 @@ Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbo
 | LB / RB, styrekors venstre/høyre | Dreier i bittesmå steg (hold inne for å gli sakte) |
 | A | Skyt / klikk |
 | X (hold inne) | Raskere tid |
-| B / Start | Escape (tilbake / pause) |
-| Høyre stikk | Fri peker i menyer (til nivå 2 er ferdig) |
+| Start | Åpner menyen (trykker Menu-knappen) |
+| Høyre stikk | Fri peker |
 
 ## Installere
 
@@ -52,7 +66,10 @@ spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll
 
 - leser kontrolleren via XInput (alle fire spor, den som sist ble brukt gjelder),
 - finner spillvinduet i barneprosessen,
-- regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter kanonen mot pekeren.
+- regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter kanonen mot pekeren,
+- leser spillets egen liste over knapper fra minnet til barneprosessen (bare lesing), og flytter pekeren til
+  midten av knappen som er valgt,
+- tegner ramme og knappehint i et eget gjennomsiktig vindu over spillet. `Overlay=0` i ini-filen slår det av.
 
 `src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
 
