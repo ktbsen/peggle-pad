@@ -1300,6 +1300,13 @@ static DWORD WINAPI shell_thread(LPVOID unused)
     open_log("w");
     GetModuleFileNameA(NULL, path, MAX_PATH);
     logf_("peggle-pad loaded in the shell %s (pid %lu)", path, GetCurrentProcessId());
+    {
+        char v[8];
+        if (GetEnvironmentVariableA("SteamNoOverlayUIDrawing", v, sizeof v))
+            logf_("shell: SteamNoOverlayUIDrawing=%s for the game: no Steam overlay drawing in the picture "
+                  "(Steam's FPS counter), SteamOverlay=1 in the ini keeps it", v);
+        else logf_("shell: Steam's overlay is left on (SteamOverlay=1)");
+    }
     for (;;) {
         DWORD q[2] = { find_game_child(), 0 };
         if (q[0]) EnumWindows(has_window_cb, (LPARAM)q);
@@ -1342,6 +1349,25 @@ static void force_windowed(const char *shell_exe)
     }
 }
 
+/* The small "FPS 70 ↓35 ↑188" counter in the bottom-left corner of the
+   picture is Steam's own in-game FPS counter (Steam settings, In Game,
+   "In-game FPS counter"; it is a Steam-wide setting). In this DirectDraw game
+   Steam's overlay draws it into the game's 800x600 picture, so it is scaled up
+   with it and sits on top of the game's Menu button. Steam's overlay skips all
+   its in-game drawing when SteamNoOverlayUIDrawing is set in the game's
+   environment. The shell starts the game process, so setting it here (before
+   that) is enough. SteamOverlay=1 in the ini keeps Steam's overlay. */
+static void steam_overlay_env(void)
+{
+    char ini[MAX_PATH], *slash;
+    GetModuleFileNameA(g_inst, ini, MAX_PATH);
+    slash = strrchr(ini, '\\');
+    if (slash) slash[1] = 0;
+    lstrcatA(ini, "peggle-pad.ini");
+    if (GetPrivateProfileIntA("pad", "SteamOverlay", 0, ini)) return;
+    SetEnvironmentVariableA("SteamNoOverlayUIDrawing", "1");
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
@@ -1362,6 +1388,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);     /* inside the game */
         } else {
             force_windowed(base);
+            steam_overlay_env();
             CreateThread(NULL, 0, shell_thread, NULL, 0, NULL);   /* inside the DRM shell */
         }
     }
