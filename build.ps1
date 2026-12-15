@@ -10,7 +10,7 @@ if (-not (Test-Path .venv)) {
     .\.venv\Scripts\python.exe -m pip install -q --disable-pip-version-check ziglang pefile capstone
 }
 New-Item -ItemType Directory -Force build | Out-Null
-.\.venv\Scripts\python.exe -m ziglang cc -target x86-windows-gnu -O2 -Wall -Wextra -shared -s -o build\wsock32.dll src\pad.c src\wsock32.def -lgdi32
+.\.venv\Scripts\python.exe -m ziglang cc -target x86-windows-gnu -O2 -Wall -Wextra -shared -s -o build\wsock32.dll src\pad.c src\wsock32.def -lgdi32 -ladvapi32 -ldxguid -luuid
 if ($LASTEXITCODE -ne 0) { throw "bygging feilet" }
 "bygd: build\wsock32.dll"
 if ($Install) { Copy-Item build\wsock32.dll $GameDir -Force; "kopiert til $GameDir" }

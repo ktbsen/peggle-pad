@@ -164,6 +164,10 @@ static struct {
     double cursor_speed;       /* menu cursor px/sec at full tilt */
     int    move_real_cursor;   /* 1 = also SetCursorPos */
     int    stretch;            /* 1 = picture fills the window, 0 = keeps 4:3 */
+    int    presenter;          /* 1 = show the picture ourselves (upscaling, filled sides) */
+    int    vsync;              /* 1 = wait for the screen refresh when showing a picture */
+    int    borderless;         /* 1 = borderless window as large as the monitor */
+    int    window_w, window_h; /* with borderless off: client size to set, 0 = leave */
     double load_speed;         /* game clock multiplier while the loading screen is up, 1 = off */
     int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
 } cfg;
@@ -196,7 +200,11 @@ static void load_config(void)
                   "; 1 = show the focus ring and button hints over the game, 0 = off\n"
                   "Overlay=1\n"
                   "; how much faster the game clock runs during the loading screen, 1 = original speed\n"
-                  "LoadSpeed=20\n", f);
+                  "LoadSpeed=20\n"
+                  "; 1 = sharper upscaling and blurred sides instead of black bars (Windows), 0 = the game's own picture\n"
+                  "Presenter=1\n"
+                  "; 1 = borderless window as large as the monitor, 0 = a normal window (WindowWidth/WindowHeight set its size)\n"
+                  "Borderless=1\n", f);
             fclose(f);
         }
     }
@@ -217,6 +225,11 @@ static void load_config(void)
     cfg.stretch          = (int)RD("Stretch", "0");
     cfg.overlay          = (int)RD("Overlay", "1");
     cfg.load_speed       = RD("LoadSpeed", "20");
+    cfg.presenter        = (int)RD("Presenter", "1");
+    cfg.borderless       = (int)RD("Borderless", "1");
+    cfg.vsync            = (int)RD("VSync", "1");
+    cfg.window_w         = (int)RD("WindowWidth", "0");
+    cfg.window_h         = (int)RD("WindowHeight", "0");
 #undef RD
     logf_("config: cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f realcursor=%d stretch=%d",
           cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone, cfg.move_real_cursor, cfg.stretch);
@@ -313,6 +326,9 @@ typedef struct { DWORD ptr; int x, y, w, h; int slider; char label[24]; } TARGET
 
 static HANDLE g_proc;
 static DWORD  g_proc_pid, g_wm;
+static DWORD  g_app;               /* the game's app object */
+static DWORD  g_ddi;               /* the game's DDInterface object (its DirectDraw surfaces) */
+static int    g_in_game;           /* 1 = this DLL runs inside the game process */
 static DWORD  g_mult_addr;         /* address of the app's update multiplier (a double, normally 1.0) */
 static int    g_loading_fast;      /* 1 = we have raised the multiplier */
 static DWORD  g_mult_cand[8];      /* candidates for the multiplier, checked over a few scans */
@@ -335,6 +351,7 @@ static int rd(DWORD addr, void *buf, SIZE_T n)
 #define CLS_SLIDER 4   /* left/right changes its value (a double at +0x90) */
 #define CLS_BUTTON 8   /* has its label as a std::string at +0x90 */
 #define CLS_LOADING 16 /* the loading screen */
+#define CLS_CHECKBOX 32 /* label as a std::string at +0xf4 */
 
 /* class of a widget from its MSVC RTTI name, cached per vtable */
 static int widget_class(DWORD widget)
@@ -352,6 +369,7 @@ static int widget_class(DWORD widget)
         else if (!strcmp(name, ".?AVLoadingScreen@Sexy@@")) cls = CLS_LOADING;
         else if (strstr(name, "Slider")) cls = CLS_SLIDER;
         else if (strstr(name, "Button")) cls = CLS_BUTTON;
+        else if (strstr(name, "Checkbox")) cls = CLS_CHECKBOX;
         else if (strstr(name, "Scrollbar") || strstr(name, "EditWidget")) cls = CLS_SKIP;
         logf_("ui: class %s -> %d", name, cls);
     }
@@ -379,6 +397,12 @@ static void collect(DWORD w, int ox, int oy, int depth, int in_modal, DWORD moda
             t->ptr = w; t->x = x; t->y = y; t->w = wd; t->h = h;
             t->slider = (widget_class(w) & CLS_SLIDER) != 0;
             t->label[0] = 0;
+            if (cfg.presenter && g_in_game && (widget_class(w) & CLS_CHECKBOX)) {
+                /* the game's own Fullscreen switch would fight with our window */
+                char lab[16];
+                ZeroMemory(lab, sizeof lab);
+                if (rd(w + 0xf4, lab, 10) && !strcmp(lab, "Fullscreen")) { g_ntargets--; return; }
+            }
             if (widget_class(w) & CLS_BUTTON) {
                 /* MSVC std::string: 16 bytes inline or a pointer, then length and capacity */
                 BYTE str[24];
@@ -408,12 +432,23 @@ static void find_wm(HWND h)
 {
     static DWORD buf[0x900 / 4];
     DWORD app = (DWORD)GetWindowLongA(h, GWL_USERDATA);
-    g_wm = 0;
+    g_wm = 0; g_ddi = 0; g_app = app;
     if (!rd(app, buf, sizeof buf)) { logf_("ui: cannot read the app object at %08lx", app); return; }
     for (int i = 0; i < (int)(sizeof buf / 4); i++) {
         DWORD p = buf[i], hdr[0x10];
         if (p < 0x10000 || (p & 3) || !rd(p, hdr, sizeof hdr)) continue;
-        if (hdr[4] == p && hdr[14] == (DWORD)cfg.game_w && hdr[15] == (DWORD)cfg.game_h) {
+        if (!g_ddi) {
+            /* DDInterface, by its RTTI name */
+            DWORD col = 0, td = 0;
+            char name[40];
+            ZeroMemory(name, sizeof name);
+            if (hdr[0] > 0x10000 && rd(hdr[0] - 4, &col, 4) && rd(col + 12, &td, 4) && rd(td + 8, name, sizeof name - 1) &&
+                !strcmp(name, ".?AVDDInterface@Sexy@@")) {
+                g_ddi = p;
+                logf_("ui: DDInterface at app+0x%x = %08lx", i * 4, p);
+            }
+        }
+        if (!g_wm && hdr[4] == p && hdr[14] == (DWORD)cfg.game_w && hdr[15] == (DWORD)cfg.game_h) {
             int found = 0, at = 0;
             g_wm = p;
             g_mult_ncand = 0;
@@ -430,10 +465,9 @@ static void find_wm(HWND h)
             }
             g_mult_checks = 0;
             (void)found; (void)at;
-            return;
         }
     }
-    logf_("ui: no widget manager found in the app object at %08lx", app);
+    if (!g_wm) logf_("ui: no widget manager found in the app object at %08lx", app);
 }
 
 /* Reads the current screen: gameplay or menu, and the menu's buttons. */
@@ -836,6 +870,8 @@ static void clamp_cursor(void)
     if (g_cy > cfg.game_h - 1) g_cy = cfg.game_h - 1;
 }
 
+#include "present.c"
+
 static TARGET *find_target(DWORD ptr)
 {
     if (!ptr) return NULL;
@@ -850,7 +886,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
     double aim_deg = 0;   /* 0 = straight down, positive = to the right */
     int aim_active = 0, prev_step = 0, was_gameplay = -1;
     double step_held = 0;
-    DWORD next_aim_log = 0, next_scan = 0;
+    DWORD next_aim_log = 0, next_scan = 0, next_present = 0;
     DWORD focus = 0;          /* widget the menu focus is on, 0 = none */
     int free_cursor = 0;      /* 1 = the right stick moved the cursor away */
     int nav_dir = 0;          /* held menu direction: 1 up 2 down 3 left 4 right */
@@ -866,6 +902,13 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
     if (!load_xinput()) return 0;
     load_config();
+    if (g_in_game) {
+        /* 1 ms timer resolution: the game paces its frames with Sleep(), which
+           otherwise oversleeps and gives about 90 instead of 100 frames a second */
+        HMODULE mm = LoadLibraryA("winmm.dll");
+        FARPROC tbp = mm ? GetProcAddress(mm, "timeBeginPeriod") : NULL;
+        if (tbp) ((UINT (WINAPI *)(UINT))tbp)(1);
+    }
     InitializeCriticalSection(&g_ov_lock);
     if (cfg.overlay) CreateThread(NULL, 0, overlay_thread, NULL, 0, NULL);
     QueryPerformanceFrequency(&freq);
@@ -892,6 +935,10 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         if ((int)(ms - next_scan) >= 0) {
             next_scan = ms + 50;
             scan_ui(h);
+            if (g_in_game && g_wm && g_ddi && (int)(ms - next_present) >= 0) {
+                next_present = ms + 500;
+                present_tick(h);
+            }
             if (g_gameplay != was_gameplay) {
                 was_gameplay = g_gameplay;
                 focus = 0; free_cursor = 0; nav_dir = 0; auto_focus = 0;
@@ -1169,6 +1216,29 @@ static DWORD WINAPI shell_thread(LPVOID unused)
     return pad_thread(NULL);
 }
 
+/* The presenter needs the game in its windowed mode (we make that window
+   borderless ourselves). The game reads this setting when it starts, which
+   is after the shell has loaded us. */
+static void force_windowed(const char *shell_exe)
+{
+    char ini[MAX_PATH], key[128], name[64], *dot, *slash;
+    HKEY k;
+    DWORD zero = 0;
+    GetModuleFileNameA(g_inst, ini, MAX_PATH);
+    slash = strrchr(ini, '\\');
+    if (slash) slash[1] = 0;
+    lstrcatA(ini, "peggle-pad.ini");
+    if (!GetPrivateProfileIntA("pad", "Presenter", 1, ini)) return;
+    lstrcpynA(name, shell_exe, sizeof name);
+    dot = strrchr(name, '.');
+    if (dot) *dot = 0;
+    wsprintfA(key, "Software\\Steam\\%s", name);   /* Peggle, PeggleNights */
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegSetValueExA(k, "ScreenMode", 0, REG_DWORD, (const BYTE*)&zero, sizeof zero);
+        RegCloseKey(k);
+    }
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
@@ -1184,10 +1254,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         GetModuleFileNameA(NULL, exe, MAX_PATH);
         base = strrchr(exe, '\\');
         base = base ? base + 1 : exe;
-        if (!_strnicmp(base, "popcapgame", 10))
+        if (!_strnicmp(base, "popcapgame", 10)) {
+            g_in_game = 1;
             CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);     /* inside the game */
-        else
+        } else {
+            force_windowed(base);
             CreateThread(NULL, 0, shell_thread, NULL, 0, NULL);   /* inside the DRM shell */
+        }
     }
     return TRUE;
 }

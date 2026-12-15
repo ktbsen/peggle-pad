@@ -8,7 +8,11 @@ Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres
 - **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
 - **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen, dialoger og pausemenyen. Ikke alle skjermer er gått gjennom.
 - **Overlegg:** gul ramme rundt valgt knapp, og knappehint i den svarte stripen til venstre for bildet (fullskjerm).
-- **Nivå 3, Xbox-utseende** med egne bilder i spillet og uten peker: ikke startet.
+- **Rask lasting:** lasteskjermen tar under ett sekund i stedet for ca. 12.
+- **Egen visning (Windows):** rammeløs fullskjerm i skjermens oppløsning, bikubisk oppskalering, og uskarpe,
+  nedtonede sider i stedet for svarte striper. Bildet følger skjermens oppfriskning (målt ca. 140 bilder/s på 144 Hz),
+  mens spillets egen klokke fortsatt går 100 tikk i sekundet.
+- **Nivå 3, UI tegnet i selve bildet** i Peggles stil, og uten peker: ikke startet. Overlegget er fortsatt et eget vindu.
 
 ## Kontroller
 
@@ -47,7 +51,12 @@ Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbo
 5. Første gang spillet starter, lages `peggle-pad.ini` i spillmappen. `peggle-pad.log` skrives på nytt ved hver start
    og viser om kontrolleren og spillvinduet ble funnet.
 
-Fjern `wsock32.dll` for å gå tilbake til originalen.
+Fjern `wsock32.dll` for å gå tilbake til originalen. Med `Presenter=1` settes spillet i vindusmodus
+(`ScreenMode=0` i `HKCU\Software\Steam\Peggle`), og vinduet gjøres rammeløst av DLL-en. Kryss av for Fullscreen i
+spillets Options hvis du går tilbake til originalen og vil ha spillets egen fullskjerm.
+
+Innstillinger i `peggle-pad.ini`: `Presenter` (egen visning av/på), `Borderless`, `VSync`, `LoadSpeed`, `Overlay`,
+og siktehastighetene.
 
 ## Bygge
 
@@ -62,15 +71,19 @@ Begge gir `build/wsock32.dll`. DLL-en må være 32-bit.
 `Peggle.exe` er bare et DRM-skall fra PopCap. Det pakker ut det egentlige spillet til
 `C:\ProgramData\PopCap Games\Peggle\popcapgame1.exe` og kjører det derfra. En DLL i spillmappen lastes derfor
 bare av skallet, ikke av spillet. Skallet importerer `wsock32.dll` (etter ordinalnummer), og den tar Windows fra
-spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll` og starter en tråd som:
+spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll`, og laster så seg selv inn i
+spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette (`src/pad.c`, `src/present.c`):
 
 - leser kontrolleren via XInput (alle fire spor, den som sist ble brukt gjelder),
-- finner spillvinduet i barneprosessen,
-- regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter kanonen mot pekeren,
-- leser spillets egen liste over knapper fra minnet til barneprosessen (bare lesing), og flytter pekeren til
-  midten av knappen som er valgt,
-- tegner ramme og knappehint i et eget gjennomsiktig vindu over spillet. `Overlay=0` i ini-filen slår det av.
+- leser spillets egen liste over knapper fra minnet, og flytter pekeren til midten av knappen som er valgt,
+- i et brett: regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter mot pekeren,
+- kjører spillklokka 20 ganger raskere mens lasteskjermen står (lastingen er bundet til klokka, ikke til arbeid),
+- tar over spillets siste «vis bildet»-kall (Blt til primærflaten), kopierer det ferdige 800x600-bildet og tegner
+  det selv med Direct3D 11 i spillvinduet,
+- tegner ramme og knappehint i et eget gjennomsiktig vindu over spillet. `Overlay=0` slår det av.
 
+Ingen filer på disk endres. I minnet skrives tre ting: spillklokkas multiplikator under lasting, hvor bildet
+ligger i vinduet (for musetreff), og av-flagget for spillets egen bildeventing.
 `src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
 
 Notater fra analysen av Peggle Deluxe (Steam):
