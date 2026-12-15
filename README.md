@@ -22,7 +22,7 @@ Det er en `ddraw.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres i
 
 ## Installere
 
-1. Bygg med `make` (krever `mingw-w64`). Da får du `build/ddraw.dll`.
+1. Bruk den ferdige `dist/ddraw.dll`, eller bygg selv med `make` (krever `mingw-w64`), som gir `build/ddraw.dll`.
 2. Kopier `ddraw.dll` til spillmappen, ved siden av `Peggle.exe`.
 3. **Windows:** Start spillet som vanlig.
 4. **Steam-boksen (Proton):** Sett startvalget i Steam til
