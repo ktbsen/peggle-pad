@@ -433,12 +433,23 @@ static void scan_ui(HWND h)
                 /* A dialog's buttons are separate top-level widgets that come
                    after the dialog in the list, so with a dialog up only it
                    and what lies above it can take focus. */
-                int above = !modal;
+                /* Without a modal dialog, the top-level widget that has the
+                   keyboard focus plays the same part (e.g. the dialog that
+                   introduces a level, on top of the board). */
+                DWORD anchor = modal, up = focus;
+                int above;
+                for (int i = 0; !anchor && up && i < 8; i++) {
+                    DWORD parent = 0;
+                    if (!rd(up + 0x14, &parent, 4)) break;
+                    if (!parent || parent == g_wm) anchor = up;
+                    up = parent;
+                }
+                above = !anchor;
                 for (int i = 0; i < count && node != head; i++) {
                     DWORD nd[3];
                     if (!rd(node, nd, sizeof nd)) break;
-                    if (nd[2] == modal) above = 1;
-                    collect(nd[2], 0, 0, 0, above, modal);
+                    if (nd[2] == anchor) above = 1;
+                    collect(nd[2], 0, 0, 0, above, anchor);
                     node = nd[0];
                 }
             }
@@ -464,6 +475,12 @@ static int pick_dir(double ox, double oy, double ow, double oh, int dx, int dy, 
         double along = (cx - pcx) * dx + (cy - pcy) * dy;
         double gap, off, score;
         if (t->ptr == skip || along < 4) continue;
+        /* its centre must lie past the edge of where we are, or a button that
+           is merely a few pixels off would count as being in that direction */
+        if (dx > 0 && cx < ox + ow) continue;
+        if (dx < 0 && cx > ox) continue;
+        if (dy > 0 && cy < oy + oh) continue;
+        if (dy < 0 && cy > oy) continue;
         if (dx) { gap = fmax(0, fmax(t->y - (oy + oh), oy - (t->y + t->h))); off = fabs(cy - pcy); }
         else    { gap = fmax(0, fmax(t->x - (ox + ow), ox - (t->x + t->w))); off = fabs(cx - pcx); }
         score = along + gap * 3 + off * 0.3;
@@ -481,7 +498,7 @@ static TARGET *find_label(const char *const *labels)
     return NULL;
 }
 
-static const char *const back_labels[] = { "Back", "Cancel", "No", "Done", "Close", "Resume", "Continue", "OK", NULL };
+static const char *const back_labels[] = { "Back To Game", "Back", "Cancel", "No", "Not Now", "Done", "Close", "Resume", "Continue", "OK", NULL };
 static const char *const menu_labels[] = { "Menu", NULL };
 
 /* ---------- synthetic mouse ---------- */
@@ -587,7 +604,12 @@ static void draw_hints(HDC dc, const HINT *hints, int n, int left, int bottom, d
         int cy = y + pad + i * row + row / 2, cx = x + pad + gw / 2;
         RECT gr = { x + pad, cy - r, x + pad + gw, cy + r };
         RECT tr = { x + pad + gw + (int)(6 * u), cy - row / 2, x + panel_w, cy + row / 2 };
-        if (strlen(hints[i].glyph) == 1) {
+        if (!strcmp(hints[i].glyph, "+")) {
+            /* D-pad: a cross */
+            int a = (int)(r * 0.36), l = (int)(r * 0.95);
+            fill_round(dc, cx - a, cy - l, 2 * a, 2 * l, a, hints[i].color);
+            fill_round(dc, cx - l, cy - a, 2 * l, 2 * a, a, hints[i].color);
+        } else if (strlen(hints[i].glyph) == 1) {
             fill_circle(dc, cx, cy, r, hints[i].color);
             SetTextColor(dc, RGB(16, 16, 20));
         } else {
@@ -595,7 +617,8 @@ static void draw_hints(HDC dc, const HINT *hints, int n, int left, int bottom, d
             SetTextColor(dc, RGB(16, 16, 20));
         }
         SelectObject(dc, f_glyph);
-        DrawTextA(dc, hints[i].glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (strcmp(hints[i].glyph, "+"))
+            DrawTextA(dc, hints[i].glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, f_text);
         SetTextColor(dc, RGB(245, 245, 245));
         DrawTextA(dc, hints[i].text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -609,7 +632,7 @@ static void draw_hints(HDC dc, const HINT *hints, int n, int left, int bottom, d
 static void overlay_paint(HWND w)
 {
     static const HINT menu_hints[] = {
-        { "\xd7", RGB(200, 200, 205), "Flytt" },          /* x-like cross for the D-pad */
+        { "+", RGB(200, 200, 205), "Flytt" },             /* drawn as a D-pad cross */
         { "A", RGB(120, 200, 60),  "Velg" },
         { "B", RGB(230, 70, 60),   "Tilbake" },
     };
@@ -649,7 +672,10 @@ static void overlay_paint(HWND w)
     /* hints go in the black bar left of the picture, when there is one */
     u = g_ov_drawn.sy;
     if (g_ov_drawn.ox < 136 * u) u = g_ov_drawn.ox / 136.0;
-    if (u >= 0.8) {
+    if (cfg.overlay == 3) {   /* test: draw the hints inside the picture */
+        if (g_ov_drawn.gameplay) draw_hints(dc, game_hints, 5, (int)g_ov_drawn.ox + 70, (int)g_ov_drawn.oy + 330, 1.5);
+        else draw_hints(dc, menu_hints, g_ov_drawn.has_back ? 3 : 2, (int)g_ov_drawn.ox + 20, (int)g_ov_drawn.oy + 200, 1.5);
+    } else if (u >= 0.8) {
         int margin = (int)(4 * u);
         int left = (int)g_ov_drawn.ox - (int)(128 * u) - margin;
         int bottom = (int)(g_ov_drawn.oy + cfg.game_h * g_ov_drawn.sy) - margin;
@@ -669,7 +695,7 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         int show;
         EnterCriticalSection(&g_ov_lock);
         show = g_ov.game && IsWindow(g_ov.game) &&
-               (cfg.overlay == 2 || GetForegroundWindow() == g_ov.game);
+               (cfg.overlay >= 2 || GetForegroundWindow() == g_ov.game);
         if (show && memcmp(&g_ov, &g_ov_drawn, sizeof g_ov)) {
             g_ov_drawn = g_ov;
             InvalidateRect(w, NULL, FALSE);
@@ -875,16 +901,18 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                 nav_next = ms + (dir != nav_dir ? 380 : 170);
                 auto_focus = 0;
                 if (cur && cur->slider && dir >= 3) {
-                    /* slider: left/right changes the value by clicking on the track */
-                    double v = 0, thumb = cur->h * 0.8;
+                    /* slider: left/right drags the thumb a step */
+                    double v = 0, thumb = cur->h * 0.8, nv;
                     if (rd(cur->ptr + 0x90, &v, sizeof v) && v >= 0 && v <= 1) {
-                        v += dir == 4 ? 0.1 : -0.1;
-                        if (v < 0) v = 0;
-                        if (v > 1) v = 1;
+                        nv = v + (dir == 4 ? 0.1 : -0.1);
+                        if (nv < 0) nv = 0;
+                        if (nv > 1) nv = 1;
                         g_cx = cur->x + thumb / 2 + v * (cur->w - thumb);
                         g_cy = cur->y + cur->h / 2.0;
                         send_mouse(h, WM_MOUSEMOVE);
                         g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN);
+                        g_cx += (nv - v) * (cur->w - thumb);
+                        send_mouse(h, WM_MOUSEMOVE);
                         g_lbutton = 0; send_mouse(h, WM_LBUTTONUP);
                         g_cx = cur->x + cur->w / 2.0;
                         slider_hold = ms + 150;   /* let the click land before the pointer goes back */
@@ -963,7 +991,13 @@ static DWORD WINAPI pad_thread(LPVOID unused)
            playing, otherwise the same as B. */
         if (pressed & (BTN_B | BTN_START)) {
             TARGET *t = NULL;
-            if (g_gameplay) { if (pressed & BTN_START) t = find_label(menu_labels); }
+            if (g_gameplay) {
+                if (pressed & BTN_START) {
+                    t = find_label(menu_labels);
+                    /* the board's round Menu button has no text: it is the first small button */
+                    if (!t && g_ntargets > 0 && g_targets[0].w <= 80) t = &g_targets[0];
+                }
+            }
             else t = find_label(back_labels);
             if (t) {
                 double sx = g_cx, sy = g_cy;

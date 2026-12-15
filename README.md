@@ -6,7 +6,7 @@ Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres
 ## Status
 
 - **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
-- **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen og i dialoger. Ikke alle skjermer er gått gjennom.
+- **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen, dialoger og pausemenyen. Ikke alle skjermer er gått gjennom.
 - **Overlegg:** gul ramme rundt valgt knapp, og knappehint i den svarte stripen til venstre for bildet (fullskjerm).
 - **Nivå 3, Xbox-utseende** med egne bilder i spillet og uten peker: ikke startet.
 
@@ -20,7 +20,7 @@ DLL-en ser selv om du er i en meny eller i et brett.
 |---|---|
 | Styrekors eller venstre stikk | Hopper fra knapp til knapp. På en glidebryter endrer venstre/høyre verdien. |
 | A | Velg |
-| B | Tilbake (trykker skjermens egen Back/Cancel/Done-knapp) |
+| B | Tilbake (trykker skjermens egen Back/Cancel/Done/OK-knapp) |
 | Høyre stikk | Fri peker, for det som ikke er knapper |
 
 ### I et brett
