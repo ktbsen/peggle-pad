@@ -1,47 +1,65 @@
 # peggle-pad
 
 Kontrollerstøtte for Peggle Deluxe (og senere Peggle Nights) på PC, slik den var på Xbox 360.
-Det er en `ddraw.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres ikke.
+Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres ikke.
 
 ## Status
 
-- **Nivå 1, spilling:** prototype, ikke testet ennå.
-- **Nivå 2, menynavigasjon** fra knapp til knapp: ikke startet.
+- **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
+- **Nivå 2, menynavigasjon** fra knapp til knapp: ikke startet. Inntil videre brukes høyre stikk som peker.
 - **Nivå 3, Xbox-utseende** med knappeikoner og uten peker: ikke startet.
 
 ## Kontroller (nivå 1)
 
+Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbox, som bruker samme oppsett).
+
 | Knapp | Gjør |
 |---|---|
-| Høyre eller venstre stikk | Sikter kanonen dit stikken peker. Slipper du, blir siktet stående. |
-| LT / RT | Fin-sikting mot venstre / høyre |
+| Venstre stikk, venstre/høyre | Dreier kanonen |
+| LT eller RT (hold inne) | Sakte, presis dreiing med venstre stikk |
+| LB / RB, styrekors venstre/høyre | Dreier i bittesmå steg (hold inne for å gli sakte) |
 | A | Skyt / klikk |
-| RB (hold inne) | Raskere tid |
+| X (hold inne) | Raskere tid |
 | B / Start | Escape (tilbake / pause) |
-| Back + venstre stikk | Fri peker i menyer (til nivå 2 er ferdig) |
+| Høyre stikk | Fri peker i menyer (til nivå 2 er ferdig) |
 
 ## Installere
 
-1. Bruk den ferdige `dist/ddraw.dll`, eller bygg selv med `make` (krever `mingw-w64`), som gir `build/ddraw.dll`.
-2. Kopier `ddraw.dll` til spillmappen, ved siden av `Peggle.exe`.
-3. **Windows:** Start spillet som vanlig.
+1. Bruk den ferdige `dist/wsock32.dll`, eller bygg selv (se under).
+2. Kopier `wsock32.dll` til spillmappen, ved siden av `Peggle.exe`.
+3. **Windows:** Start spillet som vanlig fra Steam.
 4. **Steam-boksen (Proton):** Sett startvalget i Steam til
-   `WINEDLLOVERRIDES="ddraw=n,b" %command%`
-5. Første gang spillet starter, lages `peggle-pad.ini` i spillmappen.
-   Treffer ikke siktet kanonen, juster `CannonX` og `CannonY` der.
+   `WINEDLLOVERRIDES="wsock32=n,b" %command%`
+5. Første gang spillet starter, lages `peggle-pad.ini` i spillmappen. `peggle-pad.log` skrives på nytt ved hver start
+   og viser om kontrolleren og spillvinduet ble funnet.
 
-Fjern `ddraw.dll` for å gå tilbake til originalen.
+Fjern `wsock32.dll` for å gå tilbake til originalen.
+
+## Bygge
+
+- Windows: `.\build.ps1` (bruker zig som C-kompilator via en lokal `.venv`), eller `.\build.ps1 -Install` for å
+  kopiere rett til spillmappen. Spillet må være lukket.
+- Mac/Linux: `make` (krever `mingw-w64`).
+
+Begge gir `build/wsock32.dll`. DLL-en må være 32-bit.
 
 ## Slik virker det
 
-Peggle sikter kanonen mot musepekeren. DLL-en leser kontrolleren via XInput, regner ut et
-punkt på en sirkel rundt kanonen i retningen stikken peker, og sender musemeldinger dit til
-spillvinduet. Siktet blir dermed absolutt, ikke en peker du må dra rundt.
+`Peggle.exe` er bare et DRM-skall fra PopCap. Det pakker ut det egentlige spillet til
+`C:\ProgramData\PopCap Games\Peggle\popcapgame1.exe` og kjører det derfra. En DLL i spillmappen lastes derfor
+bare av skallet, ikke av spillet. Skallet importerer `wsock32.dll` (etter ordinalnummer), og den tar Windows fra
+spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll` og starter en tråd som:
+
+- leser kontrolleren via XInput (alle fire spor, den som sist ble brukt gjelder),
+- finner spillvinduet i barneprosessen,
+- regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter kanonen mot pekeren.
+
+`src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
 
 Notater fra analysen av Peggle Deluxe (Steam):
-- `Peggle.exe` er et PopCap-DRM-skall. Selve spillet ligger som en PE-fil i overlay-dataene
-  (offset `0x1c5000 + 0x1a2`). Det er ingen SteamStub.
-- Spillet laster `ddraw.dll` dynamisk (`DirectDrawCreate`, `DirectDrawCreateEx`), og derfor
-  bruker vi den som inngang.
+- Den egentlige spill-exe-en ligger som en PE-fil i overlay-dataene til `Peggle.exe` (offset `0x1c5000 + 0x1a2`).
+  Det er ingen SteamStub, men spillet må startes fra Steam.
+- I fullskjerm er vinduet like stort som skjermen, og bildet ligger sentrert i 4:3. `Stretch=1` i ini-filen er for
+  oppsett der bildet strekkes ut.
 - Kanonkoden ligger i `Gun.cpp`, rundt `0x477c00–0x484300` i den indre exe-en. Vinkelen regnes
   ut med `_CIatan2` (`0x59e56a`).
