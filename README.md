@@ -83,7 +83,9 @@ spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette 
 - tegner ramme og knappehint i et eget gjennomsiktig vindu over spillet. `Overlay=0` slår det av.
 
 Ingen filer på disk endres. I minnet skrives tre ting: spillklokkas multiplikator under lasting, hvor bildet
-ligger i vinduet (for musetreff), og av-flagget for spillets egen bildeventing.
+ligger i vinduet (for musetreff), og av-flagget for spillets egen bildeventing. I tillegg endres 24 byte i spillets
+kode i minnet, slik at sjekken «er pekeren i vinduet?» bruker hele vinduet og ikke bare 800x600 øverst til venstre
+(uten det kunne man ikke skyte i det store vinduet).
 `src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
 
 Notater fra analysen av Peggle Deluxe (Steam):

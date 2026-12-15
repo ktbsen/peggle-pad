@@ -443,8 +443,73 @@ static int show_frame(void *src)
     return 1;
 }
 
+/* ---------- the game's "is the mouse in the window" check ----------
+ *
+ * Every frame the game asks whether the real cursor is inside its window:
+ *     GetCursorPos, WindowFromPoint == window, and
+ *     (0,0) <= cursor (client) < (DDInterface display width, height)
+ * The display size is 800x600 in windowed mode, so in our large window the
+ * cursor over the picture counts as outside: the game calls MouseExit, keeps
+ * its mouse-in flag (app+0x4cc) at 0, the widget manager has no widget under
+ * the mouse and the board ignores clicks (no shot). Menus and aiming still
+ * work, which hid it.
+ *
+ * Deluxe 1.01, 0x52cafc: the code that loads the far corner of that area
+ *     mov eax,[ebx+0x36c]; mov ecx,[eax+0xa0]; mov [ebp-0x24],ecx;
+ *     mov edx,[eax+0xa4]; lea eax,[ebp-0x24]      (24 bytes, esi = window)
+ * is replaced by a call that puts the client size there instead. The code
+ * after it (ClientToScreen, the compare) is unchanged. Patched only when the
+ * bytes are exactly these, from the game's main thread (inside its Blt). */
+
+#define MOUSE_AREA_RVA 0x12cafc
+static const BYTE mouse_area_orig[24] = {
+    0x8b, 0x83, 0x6c, 0x03, 0x00, 0x00,   /* mov eax,[ebx+0x36c] */
+    0x8b, 0x88, 0xa0, 0x00, 0x00, 0x00,   /* mov ecx,[eax+0xa0]  */
+    0x89, 0x4d, 0xdc,                     /* mov [ebp-0x24],ecx  */
+    0x8b, 0x90, 0xa4, 0x00, 0x00, 0x00,   /* mov edx,[eax+0xa4]  */
+    0x8d, 0x45, 0xdc,                     /* lea eax,[ebp-0x24]  */
+};
+static int g_mouse_area_done;
+
+static void WINAPI mouse_area_corner(HWND h, POINT *p)
+{
+    RECT r;
+    if (!GetClientRect(h, &r)) r.right = cfg.game_w, r.bottom = cfg.game_h;
+    p->x = r.right;
+    p->y = r.bottom;
+}
+
+static void patch_mouse_area(void)
+{
+    BYTE *at = (BYTE*)GetModuleHandleA(NULL) + MOUSE_AREA_RVA, code[24];
+    DWORD old, fn = (DWORD)(UINT_PTR)mouse_area_corner;
+    int n = 0;
+    g_mouse_area_done = 1;
+    if (IsBadReadPtr(at, sizeof code) || memcmp(at, mouse_area_orig, sizeof code)) {
+        logf_("present: unknown game version, the mouse-in-window check is left alone");
+        return;
+    }
+    code[n++] = 0x8d; code[n++] = 0x45; code[n++] = 0xdc;          /* lea eax,[ebp-0x24] */
+    code[n++] = 0x50;                                              /* push eax (POINT*)  */
+    code[n++] = 0x56;                                              /* push esi (HWND)    */
+    code[n++] = 0xb8; memcpy(code + n, &fn, 4); n += 4;            /* mov eax,helper     */
+    code[n++] = 0xff; code[n++] = 0xd0;                            /* call eax           */
+    code[n++] = 0x8b; code[n++] = 0x55; code[n++] = 0xe0;          /* mov edx,[ebp-0x20] */
+    code[n++] = 0x8d; code[n++] = 0x45; code[n++] = 0xdc;          /* lea eax,[ebp-0x24] */
+    while (n < (int)sizeof code) code[n++] = 0x90;
+    if (!VirtualProtect(at, sizeof code, PAGE_EXECUTE_READWRITE, &old)) {
+        logf_("present: cannot patch the mouse-in-window check (error %lu)", GetLastError());
+        return;
+    }
+    memcpy(at, code, sizeof code);
+    VirtualProtect(at, sizeof code, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, sizeof code);
+    logf_("present: the game's mouse-in-window check now uses the whole window");
+}
+
 static HRESULT WINAPI hook_blt(void *self, RECT *dst, void *src, RECT *srcrect, DWORD flags, void *fx)
 {
+    if (!g_mouse_area_done) patch_mouse_area();   /* main thread: not inside the code being patched */
     if (src && (DWORD)(UINT_PTR)self == g_primary && !g_present_failed) {
         if (show_frame(src)) return DD_OK;
         g_present_failed = 1;
