@@ -170,6 +170,7 @@ static struct {
     int    window_w, window_h; /* with borderless off: client size to set, 0 = leave */
     double load_speed;         /* game clock multiplier while the loading screen is up, 1 = off */
     int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
+    int    hide_cursor;        /* 1 = hide the mouse pointer while the controller is in use */
 } cfg;
 
 static void load_config(void)
@@ -204,7 +205,9 @@ static void load_config(void)
                   "; 1 = sharper upscaling and blurred sides instead of black bars (Windows), 0 = the game's own picture\n"
                   "Presenter=1\n"
                   "; 1 = borderless window as large as the monitor, 0 = a normal window (WindowWidth/WindowHeight set its size)\n"
-                  "Borderless=1\n", f);
+                  "Borderless=1\n"
+                  "; 1 = hide the mouse pointer while the controller is in use (it comes back when the mouse moves)\n"
+                  "HideCursor=1\n", f);
             fclose(f);
         }
     }
@@ -230,6 +233,7 @@ static void load_config(void)
     cfg.vsync            = (int)RD("VSync", "1");
     cfg.window_w         = (int)RD("WindowWidth", "0");
     cfg.window_h         = (int)RD("WindowHeight", "0");
+    cfg.hide_cursor      = (int)RD("HideCursor", "1");
 #undef RD
     logf_("config: cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f realcursor=%d stretch=%d",
           cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone, cfg.move_real_cursor, cfg.stretch);
@@ -674,6 +678,15 @@ static struct {
     double ox, oy, sx, sy;     /* picture rect in client coords */
 } g_ov, g_ov_drawn;
 
+/* What the presenter draws into its own picture (also under g_ov_lock). */
+static struct {
+    int   active;              /* the controller is connected and was the last input */
+    int   gameplay, has_back, ntargets;
+    int   ring, rx, ry, rw, rh;   /* selected widget, game coords */
+    DWORD last_input;          /* GetTickCount of the last controller input */
+} g_hud;
+static volatile DWORD g_frame_ms;   /* when the presenter last showed a picture */
+
 static void fill_circle(HDC dc, int cx, int cy, int r, COLORREF c)
 {
     HBRUSH b = CreateSolidBrush(c);
@@ -799,7 +812,8 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         POINT p = { 0, 0 };
         int show;
         EnterCriticalSection(&g_ov_lock);
-        show = g_ov.game && IsWindow(g_ov.game) &&
+        /* only a fallback: the presenter draws the controller UI into its own picture */
+        show = g_ov.game && IsWindow(g_ov.game) && GetTickCount() - g_frame_ms > 1000 &&
                (cfg.overlay >= 2 || GetForegroundWindow() == g_ov.game);
         if (show && memcmp(&g_ov, &g_ov_drawn, sizeof g_ov)) {
             g_ov_drawn = g_ov;
@@ -839,16 +853,89 @@ static DWORD WINAPI overlay_thread(LPVOID unused)
     return 0;
 }
 
-static void overlay_update(HWND h, const TARGET *focus)
+static void overlay_update(HWND h, const TARGET *focus, int active, DWORD last_input)
 {
     EnterCriticalSection(&g_ov_lock);
     ZeroMemory(&g_ov, sizeof g_ov);   /* also clears padding, the struct is compared with memcmp */
-    g_ov.game = h;
+    g_ov.game = active ? h : NULL;
     g_ov.gameplay = g_gameplay;
     g_ov.has_back = find_label(back_labels) != NULL;
     if (focus) { g_ov.ring = 1; g_ov.rx = focus->x; g_ov.ry = focus->y; g_ov.rw = focus->w; g_ov.rh = focus->h; }
     picture_rect(h, &g_ov.ox, &g_ov.oy, &g_ov.sx, &g_ov.sy);
+    g_hud.active = active;
+    g_hud.gameplay = g_gameplay;
+    g_hud.has_back = g_ov.has_back;
+    g_hud.ntargets = g_ntargets;
+    g_hud.ring = g_ov.ring; g_hud.rx = g_ov.rx; g_hud.ry = g_ov.ry; g_hud.rw = g_ov.rw; g_hud.rh = g_ov.rh;
+    g_hud.last_input = last_input;
     LeaveCriticalSection(&g_ov_lock);
+}
+
+/* ---------- hiding the mouse pointer while the controller is in use ----------
+ *
+ * The game checks every frame that the real pointer is inside its window and
+ * ignores clicks otherwise, so the pointer cannot be moved away: it is hidden
+ * instead. The game never calls ShowCursor (it only uses SetCursor, also
+ * outside WM_SETCURSOR), so lowering the display count on the thread that
+ * owns the window hides it whatever cursor the game sets. That must happen
+ * on the game's main thread: we subclass its window and do it from there.
+ * Raw mouse input (WM_INPUT) tells real mouse use apart from the pointer
+ * moves we make ourselves (SetCursorPos makes no raw input).
+ */
+
+#define WM_PEGGLEPAD (WM_APP + 0x3a7)
+static WNDPROC g_game_proc;
+static HWND    g_sub_hwnd;
+static int     g_sub_unicode;
+static volatile LONG g_mouse_last = 1;   /* 1 = the real mouse was used after the controller */
+static volatile LONG g_want_hidden;      /* set by the pad thread */
+static int     g_cursor_hidden;          /* main thread only */
+
+static void apply_cursor(void)
+{
+    int want = g_want_hidden && !g_mouse_last;
+    if (want && !g_cursor_hidden) { int n = ShowCursor(FALSE); g_cursor_hidden = 1; logf_("cursor: hidden (%d)", n); }
+    else if (!want && g_cursor_hidden) { int n = ShowCursor(TRUE); g_cursor_hidden = 0; logf_("cursor: shown (%d)", n); }
+}
+
+static LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INPUT) {
+        RAWINPUT ri;
+        UINT sz = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+            ri.header.dwType == RIM_TYPEMOUSE &&
+            (ri.data.mouse.lLastX || ri.data.mouse.lLastY || ri.data.mouse.usButtonFlags)) {
+            g_mouse_last = 1;
+            apply_cursor();
+        }
+    } else if (msg == WM_PEGGLEPAD) {
+        if (wp == 1) {
+            RAWINPUTDEVICE rid;
+            rid.usUsagePage = 1; rid.usUsage = 2;   /* generic desktop, mouse */
+            rid.dwFlags = 0; rid.hwndTarget = h;
+            if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
+                logf_("cursor: no raw mouse input (error %lu)", GetLastError());
+            else logf_("cursor: raw mouse input registered");
+        }
+        apply_cursor();
+        return 0;
+    }
+    return g_sub_unicode ? CallWindowProcW(g_game_proc, h, msg, wp, lp) : CallWindowProcA(g_game_proc, h, msg, wp, lp);
+}
+
+static void subclass_game_window(HWND h)
+{
+    LONG_PTR old;
+    if (!g_in_game || h == g_sub_hwnd) return;
+    g_sub_hwnd = h;
+    g_sub_unicode = IsWindowUnicode(h);
+    old = g_sub_unicode ? SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)game_wndproc)
+                        : SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)game_wndproc);
+    if (!old) { logf_("cursor: cannot subclass the game window (error %lu)", GetLastError()); return; }
+    g_game_proc = (WNDPROC)old;
+    PostMessageA(h, WM_PEGGLEPAD, 1, 0);
+    logf_("cursor: game window subclassed, the pointer hides while the controller is in use");
 }
 
 /* ---------- main input loop ---------- */
@@ -891,7 +978,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
     int free_cursor = 0;      /* 1 = the right stick moved the cursor away */
     int nav_dir = 0;          /* held menu direction: 1 up 2 down 3 left 4 right */
     int auto_focus = 0;       /* 1 = focus was chosen for the player, not by them */
-    DWORD nav_next = 0, slider_hold = 0;
+    DWORD nav_next = 0, slider_hold = 0, last_input = 0;
     LARGE_INTEGER freq, last, now;
     char path[MAX_PATH];
     (void)unused;
@@ -971,7 +1058,17 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                 }
             }
             ft = (!g_gameplay && !free_cursor) ? find_target(focus) : NULL;
-            overlay_update(have_pad ? h : NULL, ft);
+            if (g_in_game && cfg.hide_cursor) subclass_game_window(h);
+            {
+                /* the controller counts as in use until the real mouse moves */
+                int active = have_pad && (!g_game_proc || !g_mouse_last);
+                LONG hide = active && cfg.hide_cursor && GetForegroundWindow() == h;
+                overlay_update(h, ft, active, last_input);
+                if (g_game_proc && hide != g_want_hidden) {
+                    g_want_hidden = hide;
+                    PostMessageA(h, WM_PEGGLEPAD, 0, 0);
+                }
+            }
         }
         if (!have_pad) { prev = 0; continue; }
 
@@ -980,6 +1077,12 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         released = prev & ~b;
         prev = b;
         if (pressed) logf_("pad: buttons pressed 0x%04x", pressed);
+        if (b || st.Gamepad.bLeftTrigger > 40 || st.Gamepad.bRightTrigger > 40 ||
+            abs(st.Gamepad.sThumbLX) > cfg.deadzone * 32767 || abs(st.Gamepad.sThumbLY) > cfg.deadzone * 32767 ||
+            abs(st.Gamepad.sThumbRX) > cfg.deadzone * 32767 || abs(st.Gamepad.sThumbRY) > cfg.deadzone * 32767) {
+            last_input = ms;
+            if (g_mouse_last) { g_mouse_last = 0; next_scan = ms; }   /* show the UI and hide the pointer now */
+        }
 
         lmag = stick(st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, &lx, &ly);
         rmag = stick(st.Gamepad.sThumbRX, st.Gamepad.sThumbRY, &rx, &ry);

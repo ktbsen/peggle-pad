@@ -109,7 +109,31 @@ static const char SHADERS[] =
 "  c *= lerp(0.55, 1.0, s * s * (3 - 2 * s));\n"
 "  float far = saturate(d / max(1.0, max(rect.x, rect.y)));\n"
 "  c *= 1.0 - 0.45 * far * far;\n"
-"  return float4(c, 1); }\n";
+"  return float4(c, 1); }\n"
+/* controller UI, drawn over the finished frame with premultiplied alpha */
+"cbuffer O : register(b1) {\n"
+"  float4 o_box;  /* ring: centre x y, half size x y (output pixels) */\n"
+"  float4 o_par;  /* ring: corner radius, half line width, glow radius, overall alpha */\n"
+"  float4 o_fx;   /* ring: glow strength (pulse) */\n"
+"  float4 o_dst;  /* hints: x y w h of the texture on the output */\n"
+"};\n"
+"Texture2D t2 : register(t2);\n"
+"float sdrr(float2 p, float2 h, float r) {\n"
+"  float2 q = abs(p) - h + r; return length(max(q, 0)) + min(max(q.x, q.y), 0) - r; }\n"
+"float4 ps_ring(V i) : SV_Target {\n"
+"  float d = sdrr(i.p.xy - o_box.xy, o_box.zw, o_par.x);\n"
+"  float core = saturate(o_par.y - abs(d) + 0.5);\n"
+"  float g = o_par.z;\n"
+"  float outer = d > 0 ? exp(-d * d / (g * g)) : 0;\n"
+"  float inner = d < 0 ? exp(-d * d / (0.16 * g * g)) : 0;\n"
+"  float glow = (0.80 * outer + 0.30 * inner) * o_fx.x * (1 - core);\n"
+"  /* a faint dark edge just outside the line keeps it readable on bright buttons */\n"
+"  float e = (d - 2.2 * o_par.y) / (1.4 * o_par.y);\n"
+"  float rim = d > 0 ? 0.30 * exp(-e * e) * (1 - core) * (1 - glow) : 0;\n"
+"  float3 c = float3(1.0, 0.96, 0.84) * core + float3(1.0, 0.78, 0.34) * glow;\n"
+"  return float4(c, core + glow + rim) * o_par.w; }\n"
+"float4 ps_hud(V i) : SV_Target {\n"
+"  return t2.Sample(lin, (i.p.xy - o_dst.xy) / o_dst.zw) * o_par.w; }\n";
 
 /* ---------- Direct3D 11 state ---------- */
 
@@ -130,9 +154,12 @@ static struct {
     ID3D11RenderTargetView *blur_rtv[2];
     ID3D11ShaderResourceView *blur_srv[2];
     ID3D11VertexShader *vs;
-    ID3D11PixelShader *ps_copy, *ps_blur, *ps_final;
+    ID3D11PixelShader *ps_copy, *ps_blur, *ps_final, *ps_ring, *ps_hud;
     ID3D11SamplerState *samp;
-    ID3D11Buffer *cb;
+    ID3D11Buffer *cb, *cb_ui;
+    ID3D11BlendState *blend;   /* premultiplied alpha, for the controller UI */
+    ID3D11Query *q_dis[4], *q_a[4], *q_b[4];   /* GPU time of the controller UI */
+    int q_i;
     int out_w, out_h;
     int have_frame;
 } P;
@@ -238,7 +265,33 @@ static int present_init(HWND h, int w, int ht)
         hr = ID3D11Device_CreatePixelShader(P.dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &P.ps_final);
         ID3D10Blob_Release(b);
     }
+    if (SUCCEEDED(hr) && (b = compile(comp, "ps_ring", "ps_4_0"))) {
+        hr = ID3D11Device_CreatePixelShader(P.dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &P.ps_ring);
+        ID3D10Blob_Release(b);
+    }
+    if (SUCCEEDED(hr) && (b = compile(comp, "ps_hud", "ps_4_0"))) {
+        hr = ID3D11Device_CreatePixelShader(P.dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &P.ps_hud);
+        ID3D10Blob_Release(b);
+    }
     if (FAILED(hr) || !P.vs || !P.ps_copy || !P.ps_blur || !P.ps_final) { logf_("present: cannot create shaders (%08lx)", hr); return 0; }
+    {
+        D3D11_BLEND_DESC bl;
+        ZeroMemory(&bl, sizeof bl);
+        bl.RenderTarget[0].BlendEnable = TRUE;
+        bl.RenderTarget[0].SrcBlend = bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bl.RenderTarget[0].DestBlend = bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bl.RenderTarget[0].BlendOp = bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(ID3D11Device_CreateBlendState(P.dev, &bl, &P.blend))) P.blend = NULL;
+        if (!P.ps_ring || !P.ps_hud || !P.blend) logf_("present: no controller UI in the picture (shader or blend state failed)");
+    }
+    for (int i = 0; i < 4; i++) {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+        ID3D11Device_CreateQuery(P.dev, &qd, &P.q_dis[i]);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        ID3D11Device_CreateQuery(P.dev, &qd, &P.q_a[i]);
+        ID3D11Device_CreateQuery(P.dev, &qd, &P.q_b[i]);
+    }
 
     ZeroMemory(&smp, sizeof smp);
     smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -248,6 +301,8 @@ static int present_init(HWND h, int w, int ht)
     ZeroMemory(&bd, sizeof bd);
     bd.ByteWidth = 48; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(P.dev, &bd, NULL, &P.cb);
+    bd.ByteWidth = 64;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(P.dev, &bd, NULL, &P.cb_ui);
     if (FAILED(hr)) { logf_("present: cannot create state (%08lx)", hr); return 0; }
     logf_("present: Direct3D 11 ready, output %dx%d", w, ht);
     return 1;
@@ -318,6 +373,530 @@ static void fit_picture(int w, int ht, int *x0, int *y0, int *x1, int *y1)
     *x1 = *x0 + pw; *y1 = *y0 + ph;
 }
 
+static struct { int frames, gpu_n; DWORD since; double copy_ms, draw_ms, cpu_ms, gpu_ms, gpu_max; } g_stat;
+
+/* ---------- controller UI in our own picture ----------
+ *
+ * The pad thread decides what is selected and which hints apply, and puts
+ * that in g_hud (under g_ov_lock). draw_frame, on the game's main thread,
+ * copies it and draws:
+ *   - a soft, glowing rounded outline around the selected widget, gliding
+ *     from button to button and pulsing slowly (a pixel shader, so it is
+ *     sharp at any output size),
+ *   - the button hints: round Xbox glyphs with short labels, rendered on the
+ *     CPU (GDI text, our own antialiased shapes) into a texture that is only
+ *     rebuilt when its content or the output size changes.
+ */
+
+#define HUD_SS 3                  /* text supersampling */
+#define GL_A 0
+#define GL_B 1
+#define GL_X 2
+#define GL_Y 3
+#define GL_DPAD 4
+#define GL_LSTICK 5
+#define GL_LT 6
+#define GL_START 7
+#define HUD_MENU 1                /* hint sets */
+#define HUD_MENU_BACK 2
+#define HUD_GAME 3
+
+typedef struct { int glyph; const char *label; } HUDITEM;
+
+static const HUDITEM hud_menu[] = { { GL_DPAD, "Flytt" }, { GL_A, "Velg" }, { GL_B, "Tilbake" } };
+static const HUDITEM hud_game[] = { { GL_LSTICK, "Sikt" }, { GL_A, "Skyt" }, { GL_X, "Hurtig" },
+                                    { GL_LT, "Finsikt" }, { GL_START, "Pause" } };
+
+static struct {
+    ID3D11Texture2D *tex;
+    ID3D11ShaderResourceView *srv;
+    int kind, out_w, out_h, px0, py0, px1, py1;   /* what the texture was built for */
+    int x, y, w, h;                               /* where it goes on the output */
+    int column;                                   /* 1 = in the side area, 0 = inside the picture */
+} H;
+
+/* animation state, main thread only */
+static struct {
+    double t_prev;
+    float ring_a, hint_a;          /* current alpha 0..1 */
+    float cur[4], from[4], to[4];  /* ring rect in game coords: x y w h */
+    double glide_t0;
+    int have_ring;
+} A;
+
+/* --- a premultiplied float RGBA canvas --- */
+static float *cv;
+static int cw, chh;
+
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+static void cv_over(int x, int y, float r, float g, float b, float a)
+{
+    float *p, k;
+    if (x < 0 || y < 0 || x >= cw || y >= chh || a <= 0) return;
+    p = cv + ((size_t)y * cw + x) * 4;
+    k = 1 - a;
+    p[0] = r * a + p[0] * k; p[1] = g * a + p[1] * k; p[2] = b * a + p[2] * k; p[3] = a + p[3] * k;
+}
+
+static float sd_rrect(float px, float py, float cx, float cy, float hx, float hy, float r)
+{
+    float qx = fabsf(px - cx) - hx + r, qy = fabsf(py - cy) - hy + r;
+    float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+    float in = qx > qy ? qx : qy;
+    return sqrtf(ox * ox + oy * oy) + (in < 0 ? in : 0) - r;
+}
+
+/* Fills a rounded rect (a circle when hx = hy = r). soft > 1 blurs the edge.
+   grad: the top is that much lighter, the bottom that much darker. */
+static void fill_rr(float cx, float cy, float hx, float hy, float r, float soft,
+                    float cr, float cg, float cb, float ca, float grad)
+{
+    int xa = (int)floorf(cx - hx - soft - 1), xb = (int)ceilf(cx + hx + soft + 1);
+    int ya = (int)floorf(cy - hy - soft - 1), yb = (int)ceilf(cy + hy + soft + 1);
+    if (soft < 1) soft = 1;
+    for (int y = ya; y <= yb; y++) {
+        float py = y + 0.5f, t = clamp01((py - (cy - hy)) / (2 * hy));
+        float k = 1 + grad * (1 - 2 * t);
+        for (int x = xa; x <= xb; x++) {
+            float d = sd_rrect(x + 0.5f, py, cx, cy, hx, hy, r);
+            float a = clamp01(0.5f - d / soft);
+            if (a > 0) cv_over(x, y, clamp01(cr * k), clamp01(cg * k), clamp01(cb * k), a * ca);
+        }
+    }
+}
+
+/* a ring (outline) of a circle */
+static void ring_circle(float cx, float cy, float r, float w, float cr, float cg, float cb, float ca)
+{
+    int xa = (int)(cx - r - w - 2), xb = (int)(cx + r + w + 2), ya = (int)(cy - r - w - 2), yb = (int)(cy + r + w + 2);
+    for (int y = ya; y <= yb; y++)
+        for (int x = xa; x <= xb; x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+            float d = fabsf(sqrtf(dx * dx + dy * dy) - r);
+            float a = clamp01(w / 2 - d + 0.5f);
+            if (a > 0) cv_over(x, y, cr, cg, cb, a * ca);
+        }
+}
+
+/* paints a coverage map (0..1 per pixel) in one colour, shifted by dx,dy */
+static void paint_cov(const float *cov, int dx, int dy, float cr, float cg, float cb, float ca)
+{
+    for (int y = 0; y < chh; y++)
+        for (int x = 0; x < cw; x++) {
+            int sx = x - dx, sy = y - dy;
+            if (sx < 0 || sy < 0 || sx >= cw || sy >= chh) continue;
+            if (cov[(size_t)sy * cw + sx] > 0) cv_over(x, y, cr, cg, cb, cov[(size_t)sy * cw + sx] * ca);
+        }
+}
+
+static void box_blur(float *m, int w, int h, int r)
+{
+    float *tmp = (float*)malloc((size_t)w * h * sizeof(float));
+    if (!tmp || r < 1) { free(tmp); return; }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                float s = 0;
+                for (int k = -r; k <= r; k++) { int xx = x + k; if (xx >= 0 && xx < w) s += m[(size_t)y * w + xx]; }
+                tmp[(size_t)y * w + x] = s / (2 * r + 1);
+            }
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                float s = 0;
+                for (int k = -r; k <= r; k++) { int yy = y + k; if (yy >= 0 && yy < h) s += tmp[(size_t)yy * w + x]; }
+                m[(size_t)y * w + x] = s / (2 * r + 1);
+            }
+    }
+    free(tmp);
+}
+
+/* --- text, rendered by GDI in white on black at HUD_SS times the size --- */
+static HDC tdc;
+static HBITMAP tbmp;
+static DWORD *tbits;
+
+static int text_begin(void)
+{
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = cw * HUD_SS; bi.bmiHeader.biHeight = -chh * HUD_SS;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    tdc = CreateCompatibleDC(NULL);
+    tbmp = tdc ? CreateDIBSection(tdc, &bi, DIB_RGB_COLORS, (void**)&tbits, NULL, 0) : NULL;
+    if (!tbmp) { if (tdc) DeleteDC(tdc); tdc = NULL; return 0; }
+    SelectObject(tdc, tbmp);
+    SetBkMode(tdc, TRANSPARENT);
+    SetTextColor(tdc, RGB(255, 255, 255));
+    ZeroMemory(tbits, (size_t)cw * chh * HUD_SS * HUD_SS * 4);
+    return 1;
+}
+
+static HFONT hud_font(float size, int bold)
+{
+    return CreateFontA(-(int)(size * HUD_SS + 0.5f), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                       bold ? "Segoe UI" : "Segoe UI Semibold");
+}
+
+/* width of a text in canvas pixels (works before text_begin too) */
+static float text_width(const char *s, float size, int bold)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = hud_font(size, bold);
+    HGDIOBJ of = SelectObject(dc, f);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32A(dc, s, lstrlenA(s), &sz);
+    SelectObject(dc, of); DeleteObject(f); DeleteDC(dc);
+    return (float)sz.cx / HUD_SS;
+}
+
+/* draws s with its capitals centred on cy; x is the left edge, or the centre */
+static void text_put(const char *s, float x, float cy, float size, int bold, int centre)
+{
+    HFONT f = hud_font(size, bold);
+    HGDIOBJ of = SelectObject(tdc, f);
+    TEXTMETRICA tm;
+    SIZE sz;
+    float em, top;
+    GetTextMetricsA(tdc, &tm);
+    GetTextExtentPoint32A(tdc, s, lstrlenA(s), &sz);
+    em = (float)(tm.tmHeight - tm.tmInternalLeading);
+    top = cy * HUD_SS - tm.tmAscent + 0.35f * em;   /* Segoe UI capitals are about 0.7 em */
+    TextOutA(tdc, (int)(x * HUD_SS - (centre ? sz.cx / 2.0f : 0) + 0.5f), (int)(top + 0.5f), s, lstrlenA(s));
+    SelectObject(tdc, of);
+    DeleteObject(f);
+}
+
+/* downsamples what was drawn into a coverage map and clears the text bitmap */
+static void text_take(float *cov)
+{
+    GdiFlush();
+    for (int y = 0; y < chh; y++)
+        for (int x = 0; x < cw; x++) {
+            unsigned s = 0;
+            for (int j = 0; j < HUD_SS; j++)
+                for (int i = 0; i < HUD_SS; i++)
+                    s += (tbits[((size_t)(y * HUD_SS + j)) * cw * HUD_SS + x * HUD_SS + i] >> 8) & 0xff;
+            cov[(size_t)y * cw + x] = s / (255.0f * HUD_SS * HUD_SS);
+        }
+    ZeroMemory(tbits, (size_t)cw * chh * HUD_SS * HUD_SS * 4);
+}
+
+static void text_end(void)
+{
+    if (tdc) DeleteDC(tdc);
+    if (tbmp) DeleteObject(tbmp);
+    tdc = NULL; tbmp = NULL; tbits = NULL;
+}
+
+/* glyph width in canvas pixels, for a glyph of radius R */
+static float glyph_w(int g, float R) { return g == GL_LT ? 2.5f * R : 2 * R; }
+
+/* Paints one glyph centred on cx,cy. Letters are put into the text bitmap
+   (white), the caller paints them afterwards with letter_ink. */
+static void glyph_paint(int g, float cx, float cy, float R, float u)
+{
+    static const float col[4][3] = {
+        { 0.36f, 0.73f, 0.25f },   /* A green */
+        { 0.89f, 0.25f, 0.21f },   /* B red */
+        { 0.18f, 0.50f, 0.91f },   /* X blue */
+        { 0.98f, 0.76f, 0.13f },   /* Y yellow */
+    };
+    const float nr = 0.93f, ng = 0.93f, nb = 0.95f;   /* neutral: light grey */
+    const float ink = 0.16f;                          /* dark symbol on light grey */
+    float hw = glyph_w(g, R) / 2;
+    float r = g == GL_LT ? R * 0.62f : R;
+    /* soft drop shadow */
+    fill_rr(cx, cy + 0.10f * R, hw, R, r, 0.35f * R, 0, 0, 0, 0.45f, 0);
+    if (g <= GL_Y) {
+        fill_rr(cx, cy, hw, R, r, 1, col[g][0], col[g][1], col[g][2], 1, 0.10f);
+        /* a faint darker rim gives the edge some definition on bright backgrounds */
+        ring_circle(cx, cy, R - 0.5f * u, 1.0f * u, col[g][0] * 0.6f, col[g][1] * 0.6f, col[g][2] * 0.6f, 0.35f);
+        text_put(g == GL_A ? "A" : g == GL_B ? "B" : g == GL_X ? "X" : "Y", cx, cy, 1.18f * R, 1, 1);
+        return;
+    }
+    fill_rr(cx, cy, hw, R, r, 1, nr, ng, nb, 1, 0.06f);
+    if (g == GL_DPAD) {
+        float a = 0.19f * R, l = 0.62f * R;
+        fill_rr(cx, cy, a, l, 0.35f * a, 1, ink, ink, ink + 0.02f, 1, 0);
+        fill_rr(cx, cy, l, a, 0.35f * a, 1, ink, ink, ink + 0.02f, 1, 0);
+    } else if (g == GL_START) {
+        float bw = 0.50f * R, bh = 0.075f * R;
+        for (int k = -1; k <= 1; k++) fill_rr(cx, cy + k * 0.30f * R, bw, bh, bh, 1, ink, ink, ink + 0.02f, 1, 0);
+    } else if (g == GL_LSTICK) {
+        ring_circle(cx, cy, 0.74f * R, 0.11f * R, ink, ink, ink + 0.02f, 0.55f);
+        text_put("L", cx, cy, 1.05f * R, 1, 1);
+    } else if (g == GL_LT) {
+        text_put("LT", cx, cy, 0.98f * R, 1, 1);
+    }
+}
+
+/* which glyphs want a dark letter (on light grey or yellow) */
+static int glyph_dark_letter(int g) { return g == GL_Y || g >= GL_DPAD; }
+
+/* Builds the hint texture for one set of hints. column = 1: stacked rows
+   (for the side area), 0: one row (inside the picture). u = scale. */
+static int hud_build(int kind, int column, float u)
+{
+    const HUDITEM *it = kind == HUD_GAME ? hud_game : hud_menu;
+    int n = kind == HUD_GAME ? 5 : kind == HUD_MENU_BACK ? 3 : 2;
+    float R = 15 * u, rowh = 46 * u, gap = 11 * u, lab = 23 * u, padx = 18 * u, pady = 12 * u, sh = 12 * u;
+    float spacing = 26 * u, gcol = 0, lw[8], total = 0, W, Hh;
+    float *cov_lab = NULL, *cov_let = NULL;
+    BYTE *px = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SUBRESOURCE_DATA sd;
+    HRESULT hr;
+
+    for (int i = 0; i < n; i++) {
+        lw[i] = text_width(it[i].label, lab, 0);
+        if (glyph_w(it[i].glyph, R) > gcol) gcol = glyph_w(it[i].glyph, R);
+        total += glyph_w(it[i].glyph, R) + gap + lw[i] + (i ? spacing : 0);
+    }
+    if (column) {
+        float lmax = 0;
+        for (int i = 0; i < n; i++) if (lw[i] > lmax) lmax = lw[i];
+        W = 2 * sh + 2 * padx + gcol + gap + lmax;
+        Hh = 2 * sh + 2 * pady + n * rowh;
+    } else {
+        W = 2 * sh + 2 * padx + total;
+        Hh = 2 * sh + 2 * pady + rowh;
+    }
+    cw = (int)ceilf(W); chh = (int)ceilf(Hh);
+    cv = (float*)calloc((size_t)cw * chh * 4, sizeof(float));
+    cov_lab = (float*)calloc((size_t)cw * chh, sizeof(float));
+    cov_let = (float*)calloc((size_t)cw * chh, sizeof(float));
+    px = (BYTE*)malloc((size_t)cw * chh * 4);
+    if (!cv || !cov_lab || !cov_let || !px || !text_begin()) {
+        free(cv); free(cov_lab); free(cov_let); free(px); cv = NULL;
+        return 0;
+    }
+
+    /* a very light backing, a little stronger inside the picture */
+    fill_rr(W / 2, Hh / 2, W / 2 - sh, Hh / 2 - sh, column ? 22 * u : (Hh / 2 - sh), 1.5f * u,
+            0.03f, 0.03f, 0.06f, column ? 0.20f : 0.42f, 0);
+
+    /* labels: first their coverage, for the shadow */
+    {
+        float x = sh + padx;
+        for (int i = 0; i < n; i++) {
+            float cy = column ? sh + pady + rowh * (i + 0.5f) : Hh / 2;
+            float lx = column ? sh + padx + gcol + gap : x + glyph_w(it[i].glyph, R) + gap;
+            text_put(it[i].label, lx, cy, lab, 0, 0);
+            x += glyph_w(it[i].glyph, R) + gap + lw[i] + spacing;
+        }
+        text_take(cov_lab);
+    }
+    {
+        /* soft shadow under the labels */
+        float *sh_m = (float*)malloc((size_t)cw * chh * sizeof(float));
+        if (sh_m) {
+            memcpy(sh_m, cov_lab, (size_t)cw * chh * sizeof(float));
+            box_blur(sh_m, cw, chh, (int)(1.6f * u + 0.5f));
+            paint_cov(sh_m, 0, (int)(1.5f * u + 0.5f), 0, 0, 0, 0.85f);
+            free(sh_m);
+        }
+    }
+    /* glyphs; their letters go into the text bitmap and are painted after,
+       light or dark depending on the glyph */
+    for (int pass = 0; pass < 2; pass++) {
+        float x = sh + padx;
+        if (pass) text_take(cov_let);
+        for (int i = 0; i < n; i++) {
+            float cy = column ? sh + pady + rowh * (i + 0.5f) : Hh / 2;
+            float gx = column ? sh + padx + gcol / 2 : x + glyph_w(it[i].glyph, R) / 2;
+            if (!pass) glyph_paint(it[i].glyph, gx, cy, R, u);
+            else {
+                float hw = glyph_w(it[i].glyph, R) / 2 + 1;
+                int dk = glyph_dark_letter(it[i].glyph);
+                float ink = dk ? 0.16f : 1.0f;
+                for (int y = (int)(cy - R - 1); y <= (int)(cy + R + 1); y++)
+                    for (int xx = (int)(gx - hw); xx <= (int)(gx + hw); xx++)
+                        if (y >= 0 && xx >= 0 && y < chh && xx < cw && cov_let[(size_t)y * cw + xx] > 0)
+                            cv_over(xx, y, ink, ink, ink + (dk ? 0.02f : 0), cov_let[(size_t)y * cw + xx]);
+            }
+            x += glyph_w(it[i].glyph, R) + gap + lw[i] + spacing;
+        }
+    }
+    /* the labels themselves */
+    paint_cov(cov_lab, 0, 0, 1, 1, 1, 1);
+    text_end();
+
+    for (int i = 0; i < cw * chh; i++) {
+        const float *p = cv + (size_t)i * 4;
+        px[i * 4 + 0] = (BYTE)(clamp01(p[2]) * 255 + 0.5f);
+        px[i * 4 + 1] = (BYTE)(clamp01(p[1]) * 255 + 0.5f);
+        px[i * 4 + 2] = (BYTE)(clamp01(p[0]) * 255 + 0.5f);
+        px[i * 4 + 3] = (BYTE)(clamp01(p[3]) * 255 + 0.5f);
+    }
+    if (H.srv) { ID3D11ShaderResourceView_Release(H.srv); H.srv = NULL; }
+    if (H.tex) { ID3D11Texture2D_Release(H.tex); H.tex = NULL; }
+    ZeroMemory(&td, sizeof td);
+    td.Width = cw; td.Height = chh; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    sd.pSysMem = px; sd.SysMemPitch = cw * 4; sd.SysMemSlicePitch = 0;
+    hr = ID3D11Device_CreateTexture2D(P.dev, &td, &sd, &H.tex);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(P.dev, (ID3D11Resource*)H.tex, NULL, &H.srv);
+    H.w = cw; H.h = chh;
+    free(cv); free(cov_lab); free(cov_let); free(px); cv = NULL;
+    return SUCCEEDED(hr);
+}
+
+/* Makes sure the hint texture fits the current hint set and output size, and
+   knows where it goes. */
+static void hud_layout(int kind, int x0, int y0, int x1, int y1)
+{
+    float u = P.out_h / 1080.0f * 1.15f, sh, margin;
+    int column = 0;
+    LARGE_INTEGER f, a, b;
+    if (kind == H.kind && P.out_w == H.out_w && P.out_h == H.out_h && x0 == H.px0 && y0 == H.py0 &&
+        x1 == H.px1 && y1 == H.py1 && H.srv) return;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    H.kind = kind; H.out_w = P.out_w; H.out_h = P.out_h; H.px0 = x0; H.py0 = y0; H.px1 = x1; H.py1 = y1;
+    if (u < 0.55f) u = 0.55f;
+    /* A column of hints in the side area when it fits there, if need be a
+       little smaller; otherwise one small row inside the picture. */
+    if (x0 > 0 && hud_build(kind, 1, u)) {
+        float panel = H.w - 2 * 12 * u, room = x0 - 2 * fmaxf(10, 8 * u);
+        if (panel <= room) column = 1;
+        else if (panel * 0.72f <= room && hud_build(kind, 1, u * room / panel)) { u = u * room / panel; column = 1; }
+    }
+    if (!column) {
+        u = (y1 - y0) / 1080.0f;
+        if (u < 0.55f) u = 0.55f;
+        if (!hud_build(kind, 0, u)) { logf_("present: cannot build the button hints"); return; }
+    }
+    H.column = column;
+    sh = 12 * u;
+    if (column) {
+        float panel = H.w - 2 * sh;
+        margin = fminf(44 * u, (x0 - panel) / 2);
+        H.x = (int)(margin - sh);
+        H.y = (int)(y1 - fmaxf(margin, 16 * u) - (H.h - sh));
+    } else {
+        margin = 16 * u;
+        H.x = (int)(x0 + margin - sh);
+        H.y = (int)(y1 - margin - (H.h - sh));
+    }
+    QueryPerformanceCounter(&b);
+    logf_("present: button hints %d built, %dx%d at %d,%d (%s), %.1f ms", kind, H.w, H.h, H.x, H.y,
+          column ? "side area" : "in the picture", (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart);
+}
+
+static void ui_pass(int vx, int vy, int vw, int vh, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const float *c)
+{
+    D3D11_VIEWPORT vp;
+    if (vx < 0) { vw += vx; vx = 0; }
+    if (vy < 0) { vh += vy; vy = 0; }
+    if (vx + vw > P.out_w) vw = P.out_w - vx;
+    if (vy + vh > P.out_h) vh = P.out_h - vy;
+    if (vw <= 0 || vh <= 0) return;
+    vp.TopLeftX = (float)vx; vp.TopLeftY = (float)vy; vp.Width = (float)vw; vp.Height = (float)vh;
+    vp.MinDepth = 0; vp.MaxDepth = 1;
+    ID3D11DeviceContext_UpdateSubresource(P.ctx, (ID3D11Resource*)P.cb_ui, 0, NULL, c, 0, 0);
+    ID3D11DeviceContext_RSSetViewports(P.ctx, 1, &vp);
+    ID3D11DeviceContext_PSSetShader(P.ctx, ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(P.ctx, 1, 1, &P.cb_ui);
+    ID3D11DeviceContext_PSSetShaderResources(P.ctx, 2, 1, &srv);
+    ID3D11DeviceContext_Draw(P.ctx, 3, 0);
+}
+
+static float approach(float v, float target, float dt, float secs)
+{
+    float step = secs > 0 ? dt / secs : 1;
+    if (v < target) { v += step; if (v > target) v = target; }
+    else if (v > target) { v -= step; if (v < target) v = target; }
+    return v;
+}
+
+/* draws the controller UI over the finished frame (main thread) */
+static void draw_ui(int x0, int y0, int x1, int y1)
+{
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    double t;
+    float dt, c[16], s = (float)(x1 - x0) / cfg.game_w, u = P.out_h / 1080.0f;
+    int hints_on, kind;
+    struct { int active, gameplay, has_back, ring, ntargets; int r[4]; DWORD last_input; } st;
+    ID3D11ShaderResourceView *none = NULL;
+
+    if (!P.ps_ring || !P.ps_hud || !P.blend || !cfg.overlay) return;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    t = (double)now.QuadPart / freq.QuadPart;
+    dt = A.t_prev ? (float)(t - A.t_prev) : 0;
+    if (dt > 0.1f) dt = 0.1f;
+    A.t_prev = t;
+
+    EnterCriticalSection(&g_ov_lock);
+    st.active = g_hud.active; st.gameplay = g_hud.gameplay; st.has_back = g_hud.has_back;
+    st.ring = g_hud.ring; st.ntargets = g_hud.ntargets; st.last_input = g_hud.last_input;
+    st.r[0] = g_hud.rx; st.r[1] = g_hud.ry; st.r[2] = g_hud.rw; st.r[3] = g_hud.rh;
+    LeaveCriticalSection(&g_ov_lock);
+
+    /* hints: while the controller is in use; in a level only for a while after the last input */
+    kind = st.gameplay ? HUD_GAME : st.has_back ? HUD_MENU_BACK : HUD_MENU;
+    /* inside the picture they cover the game's own buttons, so they fade in menus too */
+    hints_on = st.active && (st.gameplay || (H.srv && !H.column) ? GetTickCount() - st.last_input < 4000 : 1) &&
+               (st.gameplay || st.ntargets > 0);
+    if (hints_on && kind != H.kind && A.hint_a > 0.02f) hints_on = 0;   /* fade out, then switch */
+    A.hint_a = approach(A.hint_a, hints_on ? 1.0f : 0.0f, dt, hints_on ? 0.25f : 0.6f);
+
+    /* ring: glides to a new widget, fades in and out */
+    if (st.active && st.ring) {
+        float to[4] = { (float)st.r[0], (float)st.r[1], (float)st.r[2], (float)st.r[3] };
+        if (!A.have_ring || A.ring_a <= 0.01f) {
+            memcpy(A.cur, to, sizeof to); memcpy(A.from, to, sizeof to); memcpy(A.to, to, sizeof to);
+            A.glide_t0 = t - 1;
+        } else if (memcmp(to, A.to, sizeof to)) {
+            memcpy(A.from, A.cur, sizeof A.cur); memcpy(A.to, to, sizeof to);
+            A.glide_t0 = t;
+        }
+        A.have_ring = 1;
+    }
+    {
+        float k = (float)((t - A.glide_t0) / 0.11);
+        if (k > 1) k = 1;
+        k = 1 - (1 - k) * (1 - k) * (1 - k);   /* ease out */
+        for (int i = 0; i < 4; i++) A.cur[i] = A.from[i] + (A.to[i] - A.from[i]) * k;
+    }
+    A.ring_a = approach(A.ring_a, (st.active && st.ring) ? 1.0f : 0.0f, dt, st.active && st.ring ? 0.12f : 0.18f);
+    if (A.ring_a <= 0) A.have_ring = 0;
+
+    if (A.ring_a <= 0 && A.hint_a <= 0) return;
+    ID3D11DeviceContext_OMSetBlendState(P.ctx, P.blend, NULL, 0xffffffff);
+    ID3D11DeviceContext_OMSetRenderTargets(P.ctx, 1, &P.back, NULL);
+
+    if (A.ring_a > 0) {
+        float off = 3.0f * s, hx = A.cur[2] * s / 2 + off, hy = A.cur[3] * s / 2 + off;
+        float cx = x0 + (A.cur[0] + A.cur[2] / 2) * s, cy = y0 + (A.cur[1] + A.cur[3] / 2) * s;
+        float rad = (hx < hy ? hx : hy) * 0.92f, glow = 13 * u, m;
+        float pulse = 0.80f + 0.20f * (float)sin(t * 2 * PI / 1.2);
+        if (rad > 40 * s) rad = 40 * s;   /* big panels: rounded corners, not a pill */
+        ZeroMemory(c, sizeof c);
+        c[0] = cx; c[1] = cy; c[2] = hx; c[3] = hy;
+        c[4] = rad; c[5] = 1.8f * u; c[6] = glow; c[7] = A.ring_a;
+        c[8] = pulse;
+        m = glow * 3 + 4;
+        ui_pass((int)(cx - hx - m), (int)(cy - hy - m), (int)(2 * (hx + m)), (int)(2 * (hy + m)), P.ps_ring, NULL, c);
+    }
+    if (A.hint_a > 0) {
+        hud_layout(kind, x0, y0, x1, y1);
+        if (H.srv) {
+            float e = A.hint_a * A.hint_a * (3 - 2 * A.hint_a);
+            ZeroMemory(c, sizeof c);
+            c[7] = e;
+            c[12] = (float)H.x; c[13] = (float)H.y; c[14] = (float)H.w; c[15] = (float)H.h;
+            ui_pass(H.x, H.y, H.w, H.h, P.ps_hud, H.srv, c);
+        }
+    }
+    ID3D11DeviceContext_PSSetShaderResources(P.ctx, 2, 1, &none);
+    ID3D11DeviceContext_OMSetBlendState(P.ctx, NULL, NULL, 0xffffffff);
+}
+
 static void draw_frame(void)
 {
     float c[12];
@@ -339,6 +918,28 @@ static void draw_frame(void)
         }
     }
     pass(P.back, P.out_w, P.out_h, P.ps_final, P.game_srv, P.blur_srv[0], c);
+    if (P.q_dis[0] && P.q_a[3] && P.q_b[3]) {
+        /* GPU time of the controller UI, read back a few frames later */
+        int i = P.q_i, j = (P.q_i + 1) & 3;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+        UINT64 ta, tb;
+        ID3D11DeviceContext_Begin(P.ctx, (ID3D11Asynchronous*)P.q_dis[i]);
+        ID3D11DeviceContext_End(P.ctx, (ID3D11Asynchronous*)P.q_a[i]);
+        draw_ui(x0, y0, x1, y1);
+        ID3D11DeviceContext_End(P.ctx, (ID3D11Asynchronous*)P.q_b[i]);
+        ID3D11DeviceContext_End(P.ctx, (ID3D11Asynchronous*)P.q_dis[i]);
+        P.q_i = j;
+        if (g_stat.gpu_n >= 0 &&
+            ID3D11DeviceContext_GetData(P.ctx, (ID3D11Asynchronous*)P.q_dis[j], &dj, sizeof dj, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            ID3D11DeviceContext_GetData(P.ctx, (ID3D11Asynchronous*)P.q_a[j], &ta, sizeof ta, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            ID3D11DeviceContext_GetData(P.ctx, (ID3D11Asynchronous*)P.q_b[j], &tb, sizeof tb, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            !dj.Disjoint && dj.Frequency) {
+            double ms = (double)(tb - ta) * 1000.0 / (double)dj.Frequency;
+            g_stat.gpu_ms += ms;
+            if (ms > g_stat.gpu_max) g_stat.gpu_max = ms;
+            g_stat.gpu_n++;
+        }
+    } else draw_ui(x0, y0, x1, y1);
 }
 
 /* tell the game where its picture is, so that the mouse lands right */
@@ -396,14 +997,13 @@ static Blt_t  g_orig_blt;
 static HWND   g_present_hwnd;
 static volatile DWORD g_primary;      /* the game's primary surface, refreshed by the pad thread */
 static int    g_present_failed, g_pacing_done;
-static struct { int frames; DWORD since; double copy_ms, draw_ms; } g_stat;
 
 static int show_frame(void *src)
 {
     static void *cached_src;
     static IDirectDrawSurface7 *s7;
     static LARGE_INTEGER freq;
-    LARGE_INTEGER t0, t1, t2;
+    LARGE_INTEGER t0, t1, t2, t3;
     RECT cr;
     DWORD ms = GetTickCount();
 
@@ -429,16 +1029,23 @@ static int show_frame(void *src)
     if (!grab(s7)) return 0;
     QueryPerformanceCounter(&t1);
     draw_frame();
+    QueryPerformanceCounter(&t3);
     IDXGISwapChain_Present(P.sc, cfg.vsync ? 1 : 0, 0);
     QueryPerformanceCounter(&t2);
+    g_frame_ms = ms;
 
     g_stat.frames++;
     g_stat.copy_ms += (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
+    g_stat.cpu_ms += (t3.QuadPart - t1.QuadPart) * 1000.0 / freq.QuadPart;
     g_stat.draw_ms += (t2.QuadPart - t1.QuadPart) * 1000.0 / freq.QuadPart;
     if (ms - g_stat.since >= 10000) {
-        logf_("present: %.1f frames/s, copy %.2f ms, draw+wait %.2f ms per frame",
-              g_stat.frames * 1000.0 / (ms - g_stat.since), g_stat.copy_ms / g_stat.frames, g_stat.draw_ms / g_stat.frames);
-        g_stat.frames = 0; g_stat.copy_ms = g_stat.draw_ms = 0; g_stat.since = ms;
+        logf_("present: %.1f frames/s, copy %.2f ms, draw %.2f ms, draw+wait %.2f ms per frame; "
+              "controller UI on the GPU %.3f ms (max %.3f)",
+              g_stat.frames * 1000.0 / (ms - g_stat.since), g_stat.copy_ms / g_stat.frames,
+              g_stat.cpu_ms / g_stat.frames, g_stat.draw_ms / g_stat.frames,
+              g_stat.gpu_n > 0 ? g_stat.gpu_ms / g_stat.gpu_n : 0.0, g_stat.gpu_max);
+        g_stat.frames = 0; g_stat.copy_ms = g_stat.draw_ms = g_stat.cpu_ms = g_stat.gpu_ms = g_stat.gpu_max = 0;
+        g_stat.gpu_n = 0; g_stat.since = ms;
     }
     return 1;
 }

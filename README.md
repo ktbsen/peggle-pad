@@ -7,12 +7,15 @@ Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres
 
 - **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
 - **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen, dialoger og pausemenyen. Ikke alle skjermer er gått gjennom.
-- **Overlegg:** gul ramme rundt valgt knapp, og knappehint i den svarte stripen til venstre for bildet (fullskjerm).
+- **Kontroller-UI i selve bildet:** en myk, glødende ramme som glir til knappen du velger, og knappehint med
+  Xbox-symboler og norske ord nederst til venstre (i sidefeltet på brede skjermer, ellers smått inne i bildet).
+  I et brett blekner hintene etter 4 sekunder uten input. Uten egen visning (`Presenter=0`) brukes det gamle overlegget.
+- **Pekeren skjules** mens kontrolleren er i bruk, og kommer tilbake når musa beveges.
 - **Rask lasting:** lasteskjermen tar under ett sekund i stedet for ca. 12.
 - **Egen visning (Windows):** rammeløs fullskjerm i skjermens oppløsning, bikubisk oppskalering, og uskarpe,
   nedtonede sider i stedet for svarte striper. Bildet følger skjermens oppfriskning (målt ca. 140 bilder/s på 144 Hz),
-  mens spillets egen klokke fortsatt går 100 tikk i sekundet.
-- **Nivå 3, UI tegnet i selve bildet** i Peggles stil, og uten peker: ikke startet. Overlegget er fortsatt et eget vindu.
+  mens spillets egen klokke fortsatt går 100 tikk i sekundet. Det gjelder nå i hver økt (før avhang det av en
+  registerverdi spillet lagret fra forrige gang).
 
 ## Kontroller
 
@@ -55,8 +58,9 @@ Fjern `wsock32.dll` for å gå tilbake til originalen. Med `Presenter=1` settes 
 (`ScreenMode=0` i `HKCU\Software\Steam\Peggle`), og vinduet gjøres rammeløst av DLL-en. Kryss av for Fullscreen i
 spillets Options hvis du går tilbake til originalen og vil ha spillets egen fullskjerm.
 
-Innstillinger i `peggle-pad.ini`: `Presenter` (egen visning av/på), `Borderless`, `VSync`, `LoadSpeed`, `Overlay`,
-og siktehastighetene.
+Innstillinger i `peggle-pad.ini`: `Presenter` (egen visning av/på), `Borderless` (0 = vanlig vindu, med
+`WindowWidth`/`WindowHeight`), `VSync`, `LoadSpeed`, `Overlay` (0 = ingen ramme eller hint), `HideCursor`
+(0 = pekeren vises alltid), og siktehastighetene.
 
 ## Bygge
 
@@ -80,10 +84,14 @@ spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette 
 - kjører spillklokka 20 ganger raskere mens lasteskjermen står (lastingen er bundet til klokka, ikke til arbeid),
 - tar over spillets siste «vis bildet»-kall (Blt til primærflaten), kopierer det ferdige 800x600-bildet og tegner
   det selv med Direct3D 11 i spillvinduet,
-- tegner ramme og knappehint i et eget gjennomsiktig vindu over spillet. `Overlay=0` slår det av.
+- tegner ramme og knappehint inn i sitt eget bilde (en pikselshader for rammen, en tekstur for hintene som bare
+  lages på nytt når innholdet endres; under 0,1 ms per bilde). Uten egen visning brukes et gjennomsiktig vindu.
+- skjuler pekeren (`ShowCursor` på spillets tråd) mens kontrolleren er i bruk. Den kan ikke flyttes bort, for
+  spillet godtar bare klikk når den ekte pekeren er over vinduet. Rå museinput viser når den ekte musa brukes.
 
 Ingen filer på disk endres. I minnet skrives tre ting: spillklokkas multiplikator under lasting, hvor bildet
-ligger i vinduet (for musetreff), og av-flagget for spillets egen bildeventing. I tillegg endres 24 byte i spillets
+ligger i vinduet (for musetreff), og spillets to flagg for bildeventing (`mWaitForVSync` = 1, `mSoftVSyncWait` = 0).
+Spillet lagrer selv `WaitForVSync=1` i registeret når det avsluttes. I tillegg endres 24 byte i spillets
 kode i minnet, slik at sjekken «er pekeren i vinduet?» bruker hele vinduet og ikke bare 800x600 øverst til venstre
 (uten det kunne man ikke skyte i det store vinduet).
 `src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
