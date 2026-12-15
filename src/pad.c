@@ -1,4 +1,4 @@
-/*
+﻿/*
  * peggle-pad: gamepad (XInput) controls for Peggle Deluxe / Peggle Nights.
  *
  * Built as wsock32.dll and placed next to Peggle.exe.
@@ -325,7 +325,7 @@ static HWND game_window(DWORD now_ms)
  *                  +0xcc mouse source rect (where the picture is in the window)
  */
 
-typedef struct { DWORD ptr; int x, y, w, h; int slider; char label[24]; } TARGET;
+typedef struct { DWORD ptr; int x, y, w, h; int slider, list, button; char label[24]; } TARGET;
 #define MAX_TARGETS 64
 
 static HANDLE g_proc;
@@ -341,6 +341,8 @@ static TARGET g_targets[MAX_TARGETS];
 static int    g_ntargets;
 static int    g_gameplay;          /* 1 = the board has input, 0 = a menu */
 static int    g_ui_ok;             /* 1 = the widget tree could be read */
+static DWORD  g_edit;              /* a text field with the keyboard focus (new player's name), or 0 */
+static int    g_anchor_main;       /* 1 = the screen is the main menu */
 static struct { int x, y, w, h, valid; } g_src;   /* picture rect in client coords */
 
 static int rd(DWORD addr, void *buf, SIZE_T n)
@@ -356,6 +358,9 @@ static int rd(DWORD addr, void *buf, SIZE_T n)
 #define CLS_BUTTON 8   /* has its label as a std::string at +0x90 */
 #define CLS_LOADING 16 /* the loading screen */
 #define CLS_CHECKBOX 32 /* label as a std::string at +0xf4 */
+#define CLS_LIST   64  /* ListWidget: up/down moves through its lines */
+#define CLS_EDIT   128 /* EditWidget: text entry (name of a new player) */
+#define CLS_MAINMENU 256
 
 /* class of a widget from its MSVC RTTI name, cached per vtable */
 static int widget_class(DWORD widget)
@@ -374,7 +379,11 @@ static int widget_class(DWORD widget)
         else if (strstr(name, "Slider")) cls = CLS_SLIDER;
         else if (strstr(name, "Button")) cls = CLS_BUTTON;
         else if (strstr(name, "Checkbox")) cls = CLS_CHECKBOX;
-        else if (strstr(name, "Scrollbar") || strstr(name, "EditWidget")) cls = CLS_SKIP;
+        else if (strstr(name, "EditWidget")) cls = CLS_SKIP | CLS_EDIT;
+        else if (strstr(name, "ListWidget")) cls = CLS_LIST;
+        else if (!strcmp(name, ".?AVMainMenu@Sexy@@")) cls = CLS_MAINMENU;
+        /* the bar itself is not something to select (its arrow buttons are) */
+        else if (strstr(name, "Scrollbar")) cls = CLS_SKIP;
         logf_("ui: class %s -> %d", name, cls);
     }
     if (n < 64) { cache[n].vt = vt; cache[n].cls = cls; n++; }
@@ -400,6 +409,8 @@ static void collect(DWORD w, int ox, int oy, int depth, int in_modal, DWORD moda
             TARGET *t = &g_targets[g_ntargets++];
             t->ptr = w; t->x = x; t->y = y; t->w = wd; t->h = h;
             t->slider = (widget_class(w) & CLS_SLIDER) != 0;
+            t->list = (widget_class(w) & CLS_LIST) != 0;
+            t->button = (widget_class(w) & CLS_BUTTON) != 0;
             t->label[0] = 0;
             if (cfg.presenter && g_in_game && (widget_class(w) & CLS_CHECKBOX)) {
                 /* the game's own Fullscreen switch would fight with our window */
@@ -502,6 +513,11 @@ static void scan_ui(HWND h)
             g_src.valid = 1;
         }
         g_gameplay = !modal && focus && (widget_class(focus) & CLS_BOARD);
+        g_edit = 0; g_anchor_main = 0;
+        if (focus && (widget_class(focus) & CLS_EDIT)) {
+            BYTE vis = 0;
+            if (rd(focus + 0x54, &vis, 1) && vis) g_edit = focus;
+        }
         {
             head = wm[0x08 / 4]; count = (int)wm[0x0c / 4];
             if (count > 0 && count <= 200 && rd(head, &node, 4)) {
@@ -511,7 +527,7 @@ static void scan_ui(HWND h)
                 /* Without a modal dialog, the top-level widget that has the
                    keyboard focus plays the same part (e.g. the dialog that
                    introduces a level, on top of the board). */
-                DWORD anchor = modal, up = focus;
+                DWORD anchor = modal, up = focus, first = node;
                 int above;
                 for (int i = 0; !anchor && up && i < 8; i++) {
                     DWORD parent = 0;
@@ -519,7 +535,41 @@ static void scan_ui(HWND h)
                     if (!parent || parent == g_wm) anchor = up;
                     up = parent;
                 }
+                /* No focus at all (after a name dialog over the two-player
+                   selection is cancelled): start from the board, if there is
+                   one, so its own buttons behind the dialog are left out. */
+                for (int i = 0; !anchor && i < count && node != head; i++) {
+                    DWORD nd[3];
+                    if (!rd(node, nd, sizeof nd)) break;
+                    if (widget_class(nd[2]) & CLS_BOARD) anchor = nd[2];
+                    node = nd[0];
+                }
+                node = first;
+                /* Some dialogs over the board take neither focus nor the modal
+                   slot (the end-of-level tally, "Try again"): the board keeps
+                   the focus. Any visible widget on top of the board then
+                   takes over, and the screen counts as a menu. */
+                if (anchor && (widget_class(anchor) & CLS_BOARD)) {
+                    int past = 0;
+                    for (int i = 0; i < count && node != head; i++) {
+                        DWORD nd[3];
+                        BYTE vis[2];
+                        if (!rd(node, nd, sizeof nd)) break;
+                        if (past && rd(nd[2] + 0x54, vis, 2) && vis[0] && vis[1]) {
+                            int wh[2];
+                            if (rd(nd[2] + 0x38, wh, sizeof wh) && wh[0] >= 8 && wh[1] >= 8) {
+                                anchor = nd[2];
+                                g_gameplay = 0;
+                                break;
+                            }
+                        }
+                        if (nd[2] == anchor) past = 1;
+                        node = nd[0];
+                    }
+                    node = first;
+                }
                 above = !anchor;
+                g_anchor_main = anchor && (widget_class(anchor) & CLS_MAINMENU);
                 for (int i = 0; i < count && node != head; i++) {
                     DWORD nd[3];
                     if (!rd(node, nd, sizeof nd)) break;
@@ -609,6 +659,140 @@ static TARGET *find_label(const char *const *labels)
 
 static const char *const back_labels[] = { "Back To Game", "Back", "Cancel", "No", "Not Now", "Done", "Close", "Resume", "Continue", "OK", NULL };
 static const char *const menu_labels[] = { "Menu", NULL };
+/* buttons a screen should start on, best first */
+static TARGET *back_target(void);
+static const char *const primary_labels[] = { "Play Now!", "Continue", "Next Level", "Next Stage", "Next", "Retry Level",
+                                              "Back To Game", "Play", "Start", "OK", "Done", NULL };
+/* never start on these: they leave, end or delete something */
+static const char *const danger_labels[] = { "Quit", "Yes", "Delete", "Exit", "Main Menu", "Rename",
+                                             "Restart Level", "Leave", "New Level", "New Challenge", NULL };
+
+static int has_label(const TARGET *t, const char *const *labels)
+{
+    for (; *labels; labels++) if (!lstrcmpiA(t->label, *labels)) return 1;
+    return 0;
+}
+
+static int default_target(void);
+
+/* Buttons that had the selection when their screen lost it (a dialog came up
+   on top). When the dialog closes and the same button is back, the selection
+   goes back to it, as on a console: Options -> Back lands on Options again. */
+static DWORD g_mem_ptr[8], g_mem_ms[8];
+
+static void remember_focus(DWORD ptr, DWORD ms)
+{
+    int i;
+    for (i = 0; i < 8; i++) if (g_mem_ptr[i] == ptr) break;
+    if (i == 8) { memmove(g_mem_ptr + 1, g_mem_ptr, 7 * sizeof *g_mem_ptr); memmove(g_mem_ms + 1, g_mem_ms, 7 * sizeof *g_mem_ms); i = 0; }
+    g_mem_ptr[i] = ptr; g_mem_ms[i] = ms;
+}
+
+static int start_target(DWORD ms)
+{
+    DWORD best_ms = 0;
+    int best = -1;
+    for (int j = 0; j < 8; j++) {
+        if (!g_mem_ptr[j] || ms - g_mem_ms[j] > 120000) continue;
+        for (int i = 0; i < g_ntargets; i++)
+            if (g_targets[i].ptr == g_mem_ptr[j] && (best < 0 || g_mem_ms[j] > best_ms)) { best = i; best_ms = g_mem_ms[j]; }
+    }
+    return best >= 0 ? best : default_target();
+}
+
+/* The button a new screen starts on: a "go on" button if there is one
+   (Play Now!, Continue, Retry Level, OK ...); otherwise the first of the big
+   buttons that does not leave, end or delete anything; failing that the
+   screen's own way back (a "Quit? Yes / No" dialog starts on No). */
+static int default_target(void)
+{
+    int best = -1;
+    double maxa = 0;
+    TARGET *t = find_label(primary_labels), *back = back_target();
+#define OK_START(c) (!has_label(c, danger_labels) && !has_label(c, back_labels) && (c) != back)
+    if (t) return (int)(t - g_targets);
+    for (int i = 0; i < g_ntargets; i++)
+        if (OK_START(&g_targets[i])) maxa = fmax(maxa, (double)g_targets[i].w * g_targets[i].h);
+    for (int i = 0; i < g_ntargets && best < 0; i++)
+        if (OK_START(&g_targets[i]) && (double)g_targets[i].w * g_targets[i].h >= 0.5 * maxa) best = i;
+#undef OK_START
+    if (best < 0 && back) best = (int)(back - g_targets);
+    return best < 0 ? 0 : best;
+}
+
+/* What B presses: the screen's own Back/Cancel/OK... button, else its Main
+   Menu button, else the round button without text in the bottom-left corner
+   that screens like level select use as their way back (not on the main
+   menu: there that corner is Quit). NULL if none. */
+static TARGET *back_target(void)
+{
+    static const char *const main_menu[] = { "Main Menu", NULL };
+    TARGET *t = find_label(back_labels);
+    if (!t) t = find_label(main_menu);
+    if (!t && !g_anchor_main)
+        for (int i = 0; i < g_ntargets && !t; i++) {
+            TARGET *c = &g_targets[i];
+            if (!c->label[0] && !c->list && c->w <= 80 && c->h <= 80 && c->x + c->w / 2 < 70 && c->y + c->h / 2 > 530)
+                t = c;
+        }
+    /* the help pages have their round OK button in the bottom-right corner;
+       only used when there is no bottom-left one (the level screens have
+       Random Level there) */
+    if (!t && !g_anchor_main)
+        for (int i = 0; i < g_ntargets && !t; i++) {
+            TARGET *c = &g_targets[i];
+            if (!c->label[0] && c->button && c->w <= 80 && c->h <= 80 && c->x + c->w / 2 > cfg.game_w - 70 &&
+                c->y + c->h / 2 > 530)
+                t = c;
+        }
+    return t;
+}
+
+/* Page buttons: two buttons without text, of the same size, side by side
+   (the arrows under the level pictures). LB presses the left one, RB the
+   right one. 0 = left, 1 = right; NULL if the screen has none. */
+static TARGET *pager_target(int right)
+{
+    static const char *const prev_l[] = { "Previous", "Prev", NULL }, *const next_l[] = { "Next", NULL };
+    TARGET *p = find_label(prev_l), *n = find_label(next_l);
+    if (p && n) return right ? n : p;     /* the help pages */
+    for (int i = 0; i < g_ntargets; i++)
+        for (int j = 0; j < g_ntargets; j++) {
+            TARGET *a = &g_targets[i], *b = &g_targets[j];
+            int gap = b->x - (a->x + a->w);
+            if (i == j || a->label[0] || b->label[0] || !a->button || !b->button || a->w < 30) continue;
+            if (abs(a->w - b->w) > 2 || abs(a->h - b->h) > 2 || abs(a->y - b->y) > 2 || gap < -2 || gap > 24) continue;
+            return right ? b : a;
+        }
+    return NULL;
+}
+
+/* A ListWidget's lines (SexyApp ListWidget, Deluxe 1.01): +0xa0/+0xa4 the
+   std::string vector (28 bytes each), +0xc0 scroll position (double),
+   +0xd4 selected line, +0xec line height; lines start 4 px below its top.
+   Returns 0 if the values do not look right. */
+static int list_info(const TARGET *t, int *sel, int *count, double *pos, int *lh)
+{
+    DWORD v[2];
+    if (!t || !t->list || !rd(t->ptr + 0xa0, v, sizeof v) || !rd(t->ptr + 0xd4, sel, 4) ||
+        !rd(t->ptr + 0xc0, pos, sizeof *pos) || !rd(t->ptr + 0xec, lh, 4)) return 0;
+    if (v[1] < v[0] || (v[1] - v[0]) % 28 || *lh < 8 || *lh > 64 || *pos < 0 || *pos > 1000) return 0;
+    *count = (v[1] - v[0]) / 28;
+    return *count > 0 && *count < 1000;
+}
+
+/* Where the pointer and the ring go for a target: a list's selected line,
+   otherwise the whole widget. */
+static void target_rect(const TARGET *t, int *x, int *y, int *w, int *h)
+{
+    int sel, count, lh;
+    double pos;
+    *x = t->x; *y = t->y; *w = t->w; *h = t->h;
+    if (list_info(t, &sel, &count, &pos, &lh) && sel >= 0 && sel < count) {
+        int ry = t->y + 4 + (int)((sel - pos) * lh);
+        if (ry >= t->y && ry + lh <= t->y + t->h) { *y = ry; *h = lh; }
+    }
+}
 
 /* ---------- synthetic mouse ---------- */
 
@@ -662,6 +846,56 @@ static void send_key(HWND h, WORD vk, int down)
     PostMessageA(h, down ? WM_KEYDOWN : WM_KEYUP, vk, lp);
 }
 
+/* ---------- typing a name with the pad ----------
+ *
+ * The new-player dialog has a text field (EditWidget, with the keyboard
+ * focus). It takes WM_CHAR for letters and WM_KEYDOWN VK_BACK to delete.
+ * Its text is a std::string at +0x90 (Deluxe 1.01). Like an arcade high
+ * score: up/down changes the last letter, right adds one, left deletes one.
+ */
+
+#define NAME_MAX 12
+static const char name_letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+static int edit_text(char *out, int size)
+{
+    BYTE str[24];
+    DWORD len, cap, p;
+    out[0] = 0;
+    if (!g_edit || !rd(g_edit + 0x90, str, sizeof str)) return -1;
+    memcpy(&len, str + 16, 4); memcpy(&cap, str + 20, 4);
+    if (len > cap || len >= (DWORD)size) return -1;
+    if (cap < 16) memcpy(out, str, len);
+    else { memcpy(&p, str, 4); if (len && !rd(p, out, len)) return -1; }
+    out[len] = 0;
+    return (int)len;
+}
+
+static void post_char(HWND h, char c) { PostMessageA(h, WM_CHAR, (BYTE)c, 1); }
+static void post_back(HWND h) { send_key(h, VK_BACK, 1); send_key(h, VK_BACK, 0); }
+
+static void type_name(HWND h, int dir)
+{
+    char s[64];
+    int n = edit_text(s, sizeof s);
+    const char *at;
+    if (n < 0) return;
+    if (dir == 4 || ((dir == 1 || dir == 2) && n == 0)) {
+        if (n < NAME_MAX) post_char(h, dir == 2 && n == 0 ? 'Z' : 'A');
+    } else if (dir == 3) {
+        if (n > 0) post_back(h);
+    } else {
+        int k, len = (int)sizeof name_letters - 1;
+        char c = s[n - 1];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        at = strchr(name_letters, c);
+        k = at && c ? (int)(at - name_letters) : 0;
+        k = (k + (dir == 1 ? 1 : -1) + len) % len;
+        post_back(h);
+        post_char(h, name_letters[k]);
+    }
+}
+
 /* ---------- overlay: focus ring and button hints ----------
  *
  * A click-through, always-on-top window over the game. It is only shown
@@ -679,11 +913,16 @@ static struct {
 } g_ov, g_ov_drawn;
 
 /* What the presenter draws into its own picture (also under g_ov_lock). */
+#define HB_BACK  1   /* B has a button to press */
+#define HB_PAGER 2   /* LB/RB turn pages */
+#define HB_EDIT  4   /* typing a name */
 static struct {
     int   active;              /* the controller is connected and was the last input */
     int   gameplay, has_back, ntargets;
+    int   hints;               /* HB_ flags for the menu hints */
     int   ring, rx, ry, rw, rh;   /* selected widget, game coords */
     DWORD last_input;          /* GetTickCount of the last controller input */
+    short tr[MAX_TARGETS][4];  /* the screen's buttons (x y w h), to keep the hints off them */
 } g_hud;
 static volatile DWORD g_frame_ms;   /* when the presenter last showed a picture */
 
@@ -859,13 +1098,19 @@ static void overlay_update(HWND h, const TARGET *focus, int active, DWORD last_i
     ZeroMemory(&g_ov, sizeof g_ov);   /* also clears padding, the struct is compared with memcmp */
     g_ov.game = active ? h : NULL;
     g_ov.gameplay = g_gameplay;
-    g_ov.has_back = find_label(back_labels) != NULL;
-    if (focus) { g_ov.ring = 1; g_ov.rx = focus->x; g_ov.ry = focus->y; g_ov.rw = focus->w; g_ov.rh = focus->h; }
+    g_ov.has_back = back_target() != NULL;
+    if (focus) { g_ov.ring = 1; target_rect(focus, &g_ov.rx, &g_ov.ry, &g_ov.rw, &g_ov.rh); }
     picture_rect(h, &g_ov.ox, &g_ov.oy, &g_ov.sx, &g_ov.sy);
     g_hud.active = active;
     g_hud.gameplay = g_gameplay;
     g_hud.has_back = g_ov.has_back;
+    g_hud.hints = (g_ov.has_back ? HB_BACK : 0) | (g_edit ? HB_EDIT : 0) |
+                  (!g_edit && pager_target(0) ? HB_PAGER : 0);
     g_hud.ntargets = g_ntargets;
+    for (int i = 0; i < g_ntargets; i++) {
+        g_hud.tr[i][0] = (short)g_targets[i].x; g_hud.tr[i][1] = (short)g_targets[i].y;
+        g_hud.tr[i][2] = (short)g_targets[i].w; g_hud.tr[i][3] = (short)g_targets[i].h;
+    }
     g_hud.ring = g_ov.ring; g_hud.rx = g_ov.rx; g_hud.ry = g_ov.ry; g_hud.rw = g_ov.rw; g_hud.rh = g_ov.rh;
     g_hud.last_input = last_input;
     LeaveCriticalSection(&g_ov_lock);
@@ -1041,16 +1286,23 @@ static DWORD WINAPI pad_thread(LPVOID unused)
             }
             if (!g_gameplay && have_pad) {
                 ft = find_target(focus);
-                if (g_ntargets > 0 && !free_cursor && (!ft || (auto_focus && ft != &g_targets[0]))) {
-                    /* new screen: start on its first button. Screens build up
-                       over a few frames, so follow along until the player moves. */
-                    ft = &g_targets[0];
+                if (!ft && focus) remember_focus(focus, ms);
+                if (g_ntargets > 0 && !free_cursor && (!ft || (auto_focus && ft != &g_targets[start_target(ms)]))) {
+                    /* new screen: start on its main button, or back on the
+                       button that opened the dialog that just closed. Screens
+                       build up over a few frames, so follow along until the
+                       player moves. */
+                    ft = &g_targets[start_target(ms)];
+                    if (ft->ptr != focus) logf_("ui: start on '%s' (%d,%d %dx%d)", ft->label, ft->x, ft->y, ft->w, ft->h);
                     focus = ft->ptr;
                     auto_focus = 1;
                 }
                 if (ft && !free_cursor && (int)(ms - slider_hold) >= 0) {
                     /* keep the pointer on the button, also while it slides in */
-                    double cx = ft->x + ft->w / 2.0, cy = ft->y + ft->h / 2.0;
+                    int rx, ry, rw, rh;
+                    double cx, cy;
+                    target_rect(ft, &rx, &ry, &rw, &rh);
+                    cx = rx + rw / 2.0; cy = ry + rh / 2.0;
                     if (fabs(cx - g_cx) > 0.5 || fabs(cy - g_cy) > 0.5) {
                         g_cx = cx; g_cy = cy;
                         send_mouse(h, WM_MOUSEMOVE);
@@ -1110,10 +1362,27 @@ static DWORD WINAPI pad_thread(LPVOID unused)
             if (dir && (dir != nav_dir || (int)(ms - nav_next) >= 0)) {
                 static const int dxs[] = { 0, 0, 0, -1, 1 }, dys[] = { 0, -1, 1, 0, 0 };
                 TARGET *cur = free_cursor ? NULL : find_target(focus);
-                int i = -1;
+                int i = -1, sel, cnt, lh;
+                double lpos;
                 nav_next = ms + (dir != nav_dir ? 380 : 170);
                 auto_focus = 0;
-                if (cur && cur->slider && dir >= 3) {
+                if (g_edit) {
+                    /* typing a name: up/down changes the last letter, right
+                       adds a letter, left removes one */
+                    type_name(h, dir);
+                } else if (cur && dir <= 2 && list_info(cur, &sel, &cnt, &lpos, &lh) &&
+                           sel + (dir == 2 ? 1 : -1) >= 0 && sel + (dir == 2 ? 1 : -1) < cnt &&
+                           cur->y + 4 + (sel + (dir == 2 ? 1 : -1) - lpos) * lh >= cur->y &&
+                           cur->y + 4 + (sel + (dir == 2 ? 1 : -1) - lpos + 1) * lh <= cur->y + cur->h) {
+                    /* a list: up/down picks the line above or below (a click on it) */
+                    int ns = sel + (dir == 2 ? 1 : -1);
+                    g_cx = cur->x + cur->w / 2.0;
+                    g_cy = cur->y + 4 + (ns - lpos + 0.5) * lh;
+                    send_mouse(h, WM_MOUSEMOVE);
+                    g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN);
+                    g_lbutton = 0; send_mouse(h, WM_LBUTTONUP);
+                    next_scan = ms;
+                } else if (cur && cur->slider && dir >= 3) {
                     /* slider: left/right drags the thumb a step */
                     double v = 0, thumb = cur->h * 0.8, nv;
                     if (rd(cur->ptr + 0x90, &v, sizeof v) && v >= 0 && v <= 1) {
@@ -1136,10 +1405,12 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                     i = pick_dir(g_cx, g_cy, 0, 0, dxs[dir], dys[dir], 0);
                 }
                 if (i >= 0) {
+                    int rx, ry, rw, rh;
                     focus = g_targets[i].ptr;
                     free_cursor = 0;
-                    g_cx = g_targets[i].x + g_targets[i].w / 2.0;
-                    g_cy = g_targets[i].y + g_targets[i].h / 2.0;
+                    target_rect(&g_targets[i], &rx, &ry, &rw, &rh);
+                    g_cx = rx + rw / 2.0;
+                    g_cy = ry + rh / 2.0;
                     moved = 1;
                     next_scan = ms;   /* move the ring right away */
                 }
@@ -1196,6 +1467,28 @@ static DWORD WINAPI pad_thread(LPVOID unused)
             }
         }
 
+        if ((pressed & BTN_A) && !g_gameplay && g_edit) {
+            /* an empty name would not be taken: give it one */
+            char s[64];
+            if (edit_text(s, sizeof s) == 0) {
+                const char *def = "SPILLER";
+                for (; *def; def++) post_char(h, *def);
+                logf_("pad: empty name, typed a default name");
+            }
+        }
+        if ((pressed & (BTN_LB | BTN_RB)) && !g_gameplay && !g_edit) {
+            TARGET *t = pager_target((pressed & BTN_RB) != 0);
+            if (t) {
+                double sx = g_cx, sy = g_cy;
+                logf_("pad: %s turns the page", (pressed & BTN_RB) ? "RB" : "LB");
+                g_cx = t->x + t->w / 2.0; g_cy = t->y + t->h / 2.0;
+                send_mouse(h, WM_MOUSEMOVE);
+                g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN);
+                g_lbutton = 0; send_mouse(h, WM_LBUTTONUP);
+                g_cx = sx; g_cy = sy;
+                send_mouse(h, WM_MOUSEMOVE);
+            }
+        }
         if (pressed & BTN_A)  { g_lbutton = 1; send_mouse(h, WM_LBUTTONDOWN); }
         if (released & BTN_A) { g_lbutton = 0; send_mouse(h, WM_LBUTTONUP); }
         if (pressed & BTN_X)  { g_rbutton = 1; send_mouse(h, WM_RBUTTONDOWN); }
@@ -1211,7 +1504,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                     if (!t && g_ntargets > 0 && g_targets[0].w <= 80) t = &g_targets[0];
                 }
             }
-            else t = find_label(back_labels);
+            else t = back_target();
             if (t) {
                 double sx = g_cx, sy = g_cy;
                 logf_("pad: pressing the '%s' button", t->label);
@@ -1349,7 +1642,7 @@ static void force_windowed(const char *shell_exe)
     }
 }
 
-/* The small "FPS 70 ↓35 ↑188" counter in the bottom-left corner of the
+/* The small "FPS 70 â†“35 â†‘188" counter in the bottom-left corner of the
    picture is Steam's own in-game FPS counter (Steam settings, In Game,
    "In-game FPS counter"; it is a Steam-wide setting). In this DirectDraw game
    Steam's overlay draws it into the game's 800x600 picture, so it is scaled up

@@ -11,7 +11,17 @@ def tree(wd, ox, oy, depth, maxd):
     x, y, wdt, h, vis, mvis, dis, foc, down, over = info(wd)
     ax, ay = ox + x, oy + y
     flags = ("V" if vis else "-") + ("M" if mvis else "-") + ("D" if dis else "-") + ("F" if foc else "-") + ("O" if over else "-")
-    print(f"{'  '*depth}{cls(wd)} {wd:#x} abs=({ax},{ay}) {wdt}x{h} {flags}")
+    lab = ""
+    c = cls(wd) or ""
+    off = 0x90 if "Button" in c else 0xf4 if "Checkbox" in c else 0
+    if off:
+        s = rd(wd + off, 24)
+        if s:
+            ln, cap = struct.unpack_from("<II", s, 16)
+            if 0 < ln <= cap and ln < 200:
+                raw = s[:ln] if cap < 16 else rd(struct.unpack_from("<I", s, 0)[0], ln)
+                if raw: lab = " '" + raw.decode("latin1") + "'"
+    print(f"{'  '*depth}{c} {wd:#x} abs=({ax},{ay}) {wdt}x{h} {flags}{lab}")
     if depth >= maxd: return
     for c in (list_at(wd, 8) or []): tree(c, ax, ay, depth + 1, maxd)
 d = rd(wm, 0x100)

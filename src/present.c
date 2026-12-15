@@ -397,15 +397,31 @@ static struct { int frames, gpu_n; DWORD since; double copy_ms, draw_ms, cpu_ms,
 #define GL_LSTICK 5
 #define GL_LT 6
 #define GL_START 7
-#define HUD_MENU 1                /* hint sets */
-#define HUD_MENU_BACK 2
-#define HUD_GAME 3
+#define GL_LBRB 8
+#define HUD_GAME 0x100            /* hint sets: HUD_GAME, or HUD_MENU | HB_ flags */
+#define HUD_MENU 0x200
 
 typedef struct { int glyph; const char *label; } HUDITEM;
 
-static const HUDITEM hud_menu[] = { { GL_DPAD, "Flytt" }, { GL_A, "Velg" }, { GL_B, "Tilbake" } };
-static const HUDITEM hud_game[] = { { GL_LSTICK, "Sikt" }, { GL_A, "Skyt" }, { GL_X, "Hurtig" },
-                                    { GL_LT, "Finsikt" }, { GL_START, "Pause" } };
+/* the hints for a hint set; returns how many */
+static int hud_items(int kind, HUDITEM *it)
+{
+    int n = 0;
+#define ADD(g, s) (it[n].glyph = (g), it[n].label = (s), n++)
+    if (kind & HUD_GAME) {
+        ADD(GL_LSTICK, "Sikt"); ADD(GL_A, "Skyt"); ADD(GL_X, "Hurtig");
+        ADD(GL_LT, "Finsikt"); ADD(GL_LBRB, "Sm\xe5 steg"); ADD(GL_START, "Pause");
+    } else if (kind & HB_EDIT) {
+        ADD(GL_DPAD, "Opp/ned: bokstav"); ADD(GL_DPAD, "H\xf8yre: ny, venstre: slett"); ADD(GL_A, "Ferdig");
+        if (kind & HB_BACK) ADD(GL_B, "Avbryt");
+    } else {
+        ADD(GL_DPAD, "Flytt"); ADD(GL_A, "Velg");
+        if (kind & HB_PAGER) ADD(GL_LBRB, "Bla");
+        if (kind & HB_BACK) ADD(GL_B, "Tilbake");
+    }
+#undef ADD
+    return n;
+}
 
 static struct {
     ID3D11Texture2D *tex;
@@ -413,7 +429,43 @@ static struct {
     int kind, out_w, out_h, px0, py0, px1, py1;   /* what the texture was built for */
     int x, y, w, h;                               /* where it goes on the output */
     int column;                                   /* 1 = in the side area, 0 = inside the picture */
+    float u;                                      /* scale it was built at */
+    int spot;                                     /* inside the picture: where it is now (hud_place) */
 } H;
+
+/* Inside the picture (no side areas, e.g. a 4:3 screen) the row of hints
+   covers part of the game. It goes to whichever of six places along the top
+   and bottom edges covers the fewest of the screen's buttons (bottom centre
+   first, where the frame has least going on), so the game's Menu/Quit
+   buttons in the corners stay free. tr: the buttons, n of them. */
+static void hud_place(int x0, int y0, int x1, int y1, const short (*tr)[4], int n, int gameplay)
+{
+    static const int order[6] = { 1, 4, 0, 2, 3, 5 };   /* bottom: 0 left 1 centre 2 right; top: 3 4 5 */
+    float sh = 12 * H.u, m = 8 * H.u, s = (float)(x1 - x0) / cfg.game_w;
+    float pw = H.w - 2 * sh, ph = H.h - 2 * sh;          /* the visible panel */
+    double best = 1e30;
+    int spot = 1;
+    for (int k = 0; k < 6; k++) {
+        int c = order[k];
+        float px = c % 3 == 0 ? x0 + m : c % 3 == 1 ? (x0 + x1 - pw) / 2 : x1 - m - pw;
+        float py = c < 3 ? y1 - m - ph : y0 + m;
+        double cover = 0;
+        for (int i = 0; i < n; i++) {
+            float bx0 = x0 + tr[i][0] * s, by0 = y0 + tr[i][1] * s;
+            float bx1 = bx0 + tr[i][2] * s, by1 = by0 + tr[i][3] * s;
+            float ox = fminf(px + pw, bx1) - fmaxf(px, bx0), oy = fminf(py + ph, by1) - fmaxf(py, by0);
+            if (ox > 0 && oy > 0) cover += (double)ox * oy;
+        }
+        /* in a level the top edge has the score and the stage: keep to the bottom */
+        if (gameplay && c >= 3) cover += 1e12;
+        if (cover < best - 1) { best = cover; spot = c; }
+    }
+    if (spot != H.spot) logf_("present: button hints moved inside the picture to the %s %s", spot < 3 ? "bottom" : "top",
+                              spot % 3 == 0 ? "left" : spot % 3 == 1 ? "centre" : "right");
+    H.spot = spot;
+    H.x = (int)((spot % 3 == 0 ? x0 + m : spot % 3 == 1 ? (x0 + x1 - pw) / 2 : x1 - m - pw) - sh);
+    H.y = (int)((spot < 3 ? y1 - m - ph : y0 + m) - sh);
+}
 
 /* animation state, main thread only */
 static struct {
@@ -592,7 +644,7 @@ static void text_end(void)
 }
 
 /* glyph width in canvas pixels, for a glyph of radius R */
-static float glyph_w(int g, float R) { return g == GL_LT ? 2.5f * R : 2 * R; }
+static float glyph_w(int g, float R) { return g == GL_LT ? 2.5f * R : g == GL_LBRB ? 3.9f * R : 2 * R; }
 
 /* Paints one glyph centred on cx,cy. Letters are put into the text bitmap
    (white), the caller paints them afterwards with letter_ink. */
@@ -607,7 +659,7 @@ static void glyph_paint(int g, float cx, float cy, float R, float u)
     const float nr = 0.93f, ng = 0.93f, nb = 0.95f;   /* neutral: light grey */
     const float ink = 0.16f;                          /* dark symbol on light grey */
     float hw = glyph_w(g, R) / 2;
-    float r = g == GL_LT ? R * 0.62f : R;
+    float r = (g == GL_LT || g == GL_LBRB) ? R * 0.62f : R;
     /* soft drop shadow */
     fill_rr(cx, cy + 0.10f * R, hw, R, r, 0.35f * R, 0, 0, 0, 0.45f, 0);
     if (g <= GL_Y) {
@@ -630,6 +682,9 @@ static void glyph_paint(int g, float cx, float cy, float R, float u)
         text_put("L", cx, cy, 1.05f * R, 1, 1);
     } else if (g == GL_LT) {
         text_put("LT", cx, cy, 0.98f * R, 1, 1);
+    } else if (g == GL_LBRB) {
+        text_put("LB  RB", cx, cy, 0.92f * R, 1, 1);
+        fill_rr(cx, cy, 0.05f * R, 0.55f * R, 0.04f * R, 1, ink, ink, ink + 0.02f, 0.45f, 0);
     }
 }
 
@@ -640,8 +695,8 @@ static int glyph_dark_letter(int g) { return g == GL_Y || g >= GL_DPAD; }
    (for the side area), 0: one row (inside the picture). u = scale. */
 static int hud_build(int kind, int column, float u)
 {
-    const HUDITEM *it = kind == HUD_GAME ? hud_game : hud_menu;
-    int n = kind == HUD_GAME ? 5 : kind == HUD_MENU_BACK ? 3 : 2;
+    HUDITEM it[8];
+    int n = hud_items(kind, it);
     float R = 15 * u, rowh = 46 * u, gap = 11 * u, lab = 23 * u, padx = 18 * u, pady = 12 * u, sh = 12 * u;
     float spacing = 26 * u, gcol = 0, lw[8], total = 0, W, Hh;
     float *cov_lab = NULL, *cov_let = NULL;
@@ -765,11 +820,12 @@ static void hud_layout(int kind, int x0, int y0, int x1, int y1)
         else if (panel * 0.72f <= room && hud_build(kind, 1, u * room / panel)) { u = u * room / panel; column = 1; }
     }
     if (!column) {
-        u = (y1 - y0) / 1080.0f;
-        if (u < 0.55f) u = 0.55f;
+        u = 0.85f * (y1 - y0) / 1080.0f;   /* a compact row */
+        if (u < 0.5f) u = 0.5f;
         if (!hud_build(kind, 0, u)) { logf_("present: cannot build the button hints"); return; }
     }
     H.column = column;
+    H.u = u;
     sh = 12 * u;
     if (column) {
         float panel = H.w - 2 * sh;
@@ -777,9 +833,9 @@ static void hud_layout(int kind, int x0, int y0, int x1, int y1)
         H.x = (int)(margin - sh);
         H.y = (int)(y1 - fmaxf(margin, 16 * u) - (H.h - sh));
     } else {
-        margin = 16 * u;
-        H.x = (int)(x0 + margin - sh);
-        H.y = (int)(y1 - margin - (H.h - sh));
+        /* placed by hud_place, away from the screen's buttons */
+        H.x = (int)(x0 + 16 * u - sh);
+        H.y = (int)(y1 - 16 * u - (H.h - sh));
     }
     QueryPerformanceCounter(&b);
     logf_("present: button hints %d built, %dx%d at %d,%d (%s), %.1f ms", kind, H.w, H.h, H.x, H.y,
@@ -820,7 +876,9 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     double t;
     float dt, c[16], s = (float)(x1 - x0) / cfg.game_w, u = P.out_h / 1080.0f;
     int hints_on, kind;
-    struct { int active, gameplay, has_back, ring, ntargets; int r[4]; DWORD last_input; } st;
+    static struct { int active, gameplay, has_back, hints, ring, ntargets; int r[4]; DWORD last_input; short tr[MAX_TARGETS][4]; } st;
+    static int shown_kind;
+    static DWORD kind_since;
     ID3D11ShaderResourceView *none = NULL;
 
     if (!P.ps_ring || !P.ps_hud || !P.blend || !cfg.overlay) return;
@@ -834,13 +892,18 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     EnterCriticalSection(&g_ov_lock);
     st.active = g_hud.active; st.gameplay = g_hud.gameplay; st.has_back = g_hud.has_back;
     st.ring = g_hud.ring; st.ntargets = g_hud.ntargets; st.last_input = g_hud.last_input;
+    st.hints = g_hud.hints;
     st.r[0] = g_hud.rx; st.r[1] = g_hud.ry; st.r[2] = g_hud.rw; st.r[3] = g_hud.rh;
+    memcpy(st.tr, g_hud.tr, sizeof st.tr);
     LeaveCriticalSection(&g_ov_lock);
 
     /* hints: while the controller is in use; in a level only for a while after the last input */
-    kind = st.gameplay ? HUD_GAME : st.has_back ? HUD_MENU_BACK : HUD_MENU;
-    /* inside the picture they cover the game's own buttons, so they fade in menus too */
-    hints_on = st.active && (st.gameplay || (H.srv && !H.column) ? GetTickCount() - st.last_input < 4000 : 1) &&
+    kind = st.gameplay ? HUD_GAME : HUD_MENU | st.hints;
+    if (kind != shown_kind) { shown_kind = kind; kind_since = GetTickCount(); }
+    /* inside the picture they cover part of the game, so there they show for
+       a while after the last input or after the screen changed, in menus too */
+    hints_on = st.active && (st.gameplay || (H.srv && !H.column) ?
+                             GetTickCount() - st.last_input < 4000 || GetTickCount() - kind_since < 4000 : 1) &&
                (st.gameplay || st.ntargets > 0);
     if (hints_on && kind != H.kind && A.hint_a > 0.02f) hints_on = 0;   /* fade out, then switch */
     A.hint_a = approach(A.hint_a, hints_on ? 1.0f : 0.0f, dt, hints_on ? 0.25f : 0.6f);
@@ -885,6 +948,7 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     }
     if (A.hint_a > 0) {
         hud_layout(kind, x0, y0, x1, y1);
+        if (H.srv && !H.column) hud_place(x0, y0, x1, y1, st.tr, st.ntargets, st.gameplay);
         if (H.srv) {
             float e = A.hint_a * A.hint_a * (3 - 2 * A.hint_a);
             ZeroMemory(c, sizeof c);
