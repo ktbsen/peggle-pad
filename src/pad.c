@@ -152,6 +152,7 @@ static struct {
     double cursor_speed;       /* menu cursor px/sec at full tilt */
     int    move_real_cursor;   /* 1 = also SetCursorPos */
     int    stretch;            /* 1 = picture fills the window, 0 = keeps 4:3 */
+    double load_speed;         /* game clock multiplier while the loading screen is up, 1 = off */
     int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
 } cfg;
 
@@ -181,7 +182,9 @@ static void load_config(void)
                   "; 0 = the picture keeps 4:3 inside the window, 1 = it is stretched to fill it\n"
                   "Stretch=0\n"
                   "; 1 = show the focus ring and button hints over the game, 0 = off\n"
-                  "Overlay=1\n", f);
+                  "Overlay=1\n"
+                  "; how much faster the game clock runs during the loading screen, 1 = original speed\n"
+                  "LoadSpeed=20\n", f);
             fclose(f);
         }
     }
@@ -201,6 +204,7 @@ static void load_config(void)
     cfg.move_real_cursor = (int)RD("MoveRealCursor", "1");
     cfg.stretch          = (int)RD("Stretch", "0");
     cfg.overlay          = (int)RD("Overlay", "1");
+    cfg.load_speed       = RD("LoadSpeed", "20");
 #undef RD
     logf_("config: cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f realcursor=%d stretch=%d",
           cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone, cfg.move_real_cursor, cfg.stretch);
@@ -297,6 +301,10 @@ typedef struct { DWORD ptr; int x, y, w, h; int slider; char label[24]; } TARGET
 
 static HANDLE g_proc;
 static DWORD  g_proc_pid, g_wm;
+static DWORD  g_mult_addr;         /* address of the app's update multiplier (a double, normally 1.0) */
+static int    g_loading_fast;      /* 1 = we have raised the multiplier */
+static DWORD  g_mult_cand[8];      /* candidates for the multiplier, checked over a few scans */
+static int    g_mult_ncand, g_mult_checks;
 static TARGET g_targets[MAX_TARGETS];
 static int    g_ntargets;
 static int    g_gameplay;          /* 1 = the board has input, 0 = a menu */
@@ -314,6 +322,7 @@ static int rd(DWORD addr, void *buf, SIZE_T n)
 #define CLS_SKIP   2   /* not something to put focus on */
 #define CLS_SLIDER 4   /* left/right changes its value (a double at +0x90) */
 #define CLS_BUTTON 8   /* has its label as a std::string at +0x90 */
+#define CLS_LOADING 16 /* the loading screen */
 
 /* class of a widget from its MSVC RTTI name, cached per vtable */
 static int widget_class(DWORD widget)
@@ -328,6 +337,7 @@ static int widget_class(DWORD widget)
     ZeroMemory(name, sizeof name);
     if (rd(vt - 4, &col, 4) && rd(col + 12, &td, 4) && rd(td + 8, name, sizeof name - 1)) {
         if (!strcmp(name, ".?AVBoard@Sexy@@")) cls = CLS_BOARD;
+        else if (!strcmp(name, ".?AVLoadingScreen@Sexy@@")) cls = CLS_LOADING;
         else if (strstr(name, "Slider")) cls = CLS_SLIDER;
         else if (strstr(name, "Button")) cls = CLS_BUTTON;
         else if (strstr(name, "Scrollbar") || strstr(name, "EditWidget")) cls = CLS_SKIP;
@@ -392,8 +402,22 @@ static void find_wm(HWND h)
         DWORD p = buf[i], hdr[0x10];
         if (p < 0x10000 || (p & 3) || !rd(p, hdr, sizeof hdr)) continue;
         if (hdr[4] == p && hdr[14] == (DWORD)cfg.game_w && hdr[15] == (DWORD)cfg.game_h) {
+            int found = 0, at = 0;
             g_wm = p;
+            g_mult_ncand = 0;
             logf_("ui: app=%08lx, widget manager at app+0x%x = %08lx", app, i * 4, p);
+            /* The update multiplier is a double that is exactly 1.0, a little
+               after the frame time (the integer 10) in the app object. Peggle
+               Deluxe 1.01: frame time at app+0x454, multiplier at app+0x490.
+               Only trust a unique hit. */
+            for (int j = 24; j + 1 < (int)(sizeof buf / 4); j++) {
+                int near_frame_time = 0;
+                if (buf[j] != 0 || buf[j + 1] != 0x3ff00000) continue;
+                for (int b = 1; b <= 24; b++) if (buf[j - b] == 10) near_frame_time = 1;
+                if (near_frame_time && g_mult_ncand < 8) g_mult_cand[g_mult_ncand++] = app + j * 4;
+            }
+            g_mult_checks = 0;
+            (void)found; (void)at;
             return;
         }
     }
@@ -405,13 +429,14 @@ static void scan_ui(HWND h)
 {
     static DWORD tried_pid;
     DWORD pid = 0, wm[0x100 / 4], focus, modal, head, node;
-    int count, prev_gameplay = g_gameplay, prev_n = g_ntargets, prev_ok = g_ui_ok;
+    int count, prev_gameplay = g_gameplay, prev_n = g_ntargets, prev_ok = g_ui_ok, loading = 0;
 
     GetWindowThreadProcessId(h, &pid);
     if (pid != g_proc_pid) {
         if (g_proc) CloseHandle(g_proc);
-        g_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-        g_proc_pid = pid; g_wm = 0; tried_pid = 0;
+        g_proc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!g_proc) g_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        g_proc_pid = pid; g_wm = 0; tried_pid = 0; g_mult_addr = 0; g_loading_fast = 0;
         if (!g_proc) logf_("ui: cannot open the game process %lu (error %lu)", pid, GetLastError());
     }
     if (!g_wm && tried_pid != pid) { tried_pid = pid; find_wm(h); }
@@ -448,6 +473,7 @@ static void scan_ui(HWND h)
                 for (int i = 0; i < count && node != head; i++) {
                     DWORD nd[3];
                     if (!rd(node, nd, sizeof nd)) break;
+                    if (i == 0) loading = (widget_class(nd[2]) & CLS_LOADING) != 0;
                     if (nd[2] == anchor) above = 1;
                     collect(nd[2], 0, 0, 0, above, anchor);
                     node = nd[0];
@@ -456,6 +482,39 @@ static void scan_ui(HWND h)
         }
     } else {
         g_gameplay = 1;   /* cannot see the menus: behave like stage 1 */
+    }
+    /* Other doubles (a time accumulator) can pass through 1.0, the multiplier
+       stays there: keep the candidates that are still 1.0 after a few scans. */
+    if (!g_mult_addr && g_mult_ncand > 0 && g_mult_checks < 4) {
+        int n = 0;
+        for (int i = 0; i < g_mult_ncand; i++) {
+            double v = 0;
+            if (rd(g_mult_cand[i], &v, sizeof v) && v == 1.0) g_mult_cand[n++] = g_mult_cand[i];
+        }
+        g_mult_ncand = n;
+        if (++g_mult_checks == 4) {
+            /* Deluxe 1.01 leaves two: a time accumulator at app+0x468 that also
+               rests at 1.0, and the multiplier after it at app+0x490 (measured:
+               writing 10 there cuts loading from 13.0 s to 1.8 s). Take the last. */
+            if (n >= 1 && n <= 2) g_mult_addr = g_mult_cand[n - 1];
+            logf_("ui: update multiplier %s (%d candidates, using %08lx)", g_mult_addr ? "found" : "not found", n, g_mult_addr);
+        }
+    }
+    /* The loading screen loads a little per game tick, so it takes 13 seconds
+       however fast the PC is. Run the game clock faster until its button shows. */
+    if (g_mult_addr && cfg.load_speed > 1) {
+        int want = loading && g_ntargets == 0;
+        if (want != g_loading_fast) {
+            double m = want ? cfg.load_speed : 1.0;
+            SIZE_T put = 0;
+            if (WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)g_mult_addr, &m, sizeof m, &put)) {
+                g_loading_fast = want;
+                logf_("ui: loading screen, game clock x%.0f", m);
+            } else {
+                logf_("ui: cannot set the game clock (error %lu)", GetLastError());
+                g_mult_addr = 0;
+            }
+        }
     }
     if (g_gameplay != prev_gameplay || g_ntargets != prev_n || g_ui_ok != prev_ok)
         logf_("ui: %s, %d buttons%s", g_gameplay ? "gameplay" : "menu", g_ntargets,
