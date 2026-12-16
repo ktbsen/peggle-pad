@@ -4,6 +4,10 @@ Play **Peggle Deluxe** and **Peggle Nights** from Steam with a controller, the w
 Made for the couch: Steam Deck, a Steam Machine, a SteamOS or Bazzite box under the TV, Linux in Big Picture,
 or Windows. No mouse needed.
 
+I made this so my kids could play Peggle on the Steam box under our TV, from the sofa, like we used to on the
+Xbox 360. If you want the same, here it is. It's a hobby project: bug reports and ideas are welcome, but I can't
+promise fixes. — Kay
+
 peggle-pad is one small file (`wsock32.dll`) that goes in the game folder. The game's own files are not changed.
 Remove the file and the game is exactly as before.
 
@@ -201,8 +205,9 @@ Change a value and restart the game. Delete the file to get the defaults back.
   the hint window as an opaque window over the game. Gamescope scales the game's own picture, so it still fills the
   screen in 4:3.
 - **Frame rate on Linux** is the game's own. The TV's refresh rate is the limit in any case (60 Hz on most TVs).
-- **Only the Steam versions** of Peggle Deluxe (1.01) and Peggle Nights. Other versions (PopCap's own store, Origin,
-  the EA app) start fine but parts may be skipped, with a line in the log.
+- **Only the Steam versions** of Peggle Deluxe (1.01) and Peggle Nights are supported and tested. Other versions
+  (PopCap's own store, Origin, the EA app) are not tested. peggle-pad may not load there at all, or parts may be
+  skipped, with a line in the log.
 - **Antivirus.** peggle-pad loads itself into the game the way many mods do: it stands in for a Windows DLL
   (`wsock32.dll`) and starts a thread in the game process. Some antivirus programs dislike that pattern. The full
   source is here, and you can build it yourself.
@@ -265,7 +270,7 @@ Developer notes, addresses and test results (in Norwegian) are in `CLAUDE.md`.
 ## Building
 
 - **Windows:** `.\build.ps1`. It uses zig as the C compiler from a local `.venv`. The result is `build\wsock32.dll`.
-  `.\build.ps1 -Install` copies it to the game folder (the game must be closed).
+  `.\build.ps1 -Install -GameDir '<game folder>'` also copies it there (the game must be closed).
 - **Mac/Linux:** `make` (needs `mingw-w64`).
 
 The DLL must be 32-bit. The version number is in `src/version.h` and shows in the file's properties and at the top
