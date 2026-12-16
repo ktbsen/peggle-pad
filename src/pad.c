@@ -31,8 +31,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "version.h"
 
 #define PI 3.14159265358979
+
+/* Exported marker (ordinal 3000, not in the real wsock32.dll): install.ps1
+   tells our DLL apart from any other wsock32.dll by it and by the version
+   resource. */
+const char *PegglePadVersion(void) { return PP_PRODUCT " " PP_VERSION; }
 
 /* ---------- log ---------- */
 
@@ -118,7 +124,9 @@ static int read_pad(PAD_STATE *out, DWORD now_ms)
 
     for (int i = 0; i < 4; i++) {
         DWORD r;
-        /* asking for an empty slot is slow, so do that only once a second */
+        /* Empty slots are asked ten times a second (about 15 us each with
+           xinput1_4). Once a second was too seldom: a button pressed within
+           the first second after a controller came on was never seen. */
         if (!connected[i] && (int)(now_ms - next_probe[i]) < 0) continue;
         ZeroMemory(&st[i], sizeof st[i]);
         r = g_get_state(i, &st[i]);
@@ -127,7 +135,11 @@ static int read_pad(PAD_STATE *out, DWORD now_ms)
                 logf_("pad: controller connected in slot %d", i);
                 connected[i] = 1;
                 last_pkt[i] = st[i].dwPacketNumber;
-                if (active < 0) active = i;
+                /* A controller that has just connected is the one about to be
+                   used. Waiting for its next packet would lose a button that
+                   is already down in its first state: the press comes with
+                   the connection, and the next packet is the release. */
+                if (active != i) { if (active >= 0) logf_("pad: now using slot %d", i); active = i; }
             } else if (st[i].dwPacketNumber != last_pkt[i]) {
                 last_pkt[i] = st[i].dwPacketNumber;
                 if (active != i) { logf_("pad: now using slot %d", i); active = i; }
@@ -141,7 +153,7 @@ static int read_pad(PAD_STATE *out, DWORD now_ms)
                     for (int j = 0; j < 4; j++) if (connected[j]) active = j;
                 }
             }
-            next_probe[i] = now_ms + 1000;
+            next_probe[i] = now_ms + 100;
         }
     }
     if (active < 0) return 0;
@@ -171,6 +183,8 @@ static struct {
     double load_speed;         /* game clock multiplier while the loading screen is up, 1 = off */
     int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
     int    hide_cursor;        /* 1 = hide the mouse pointer while the controller is in use */
+    int    debug_no_d3d;       /* test: behave as if Direct3D 11 were missing */
+    int    debug_lose_s, debug_rebuild_fails;   /* test: lose the device after N s / let N rebuilds fail */
 } cfg;
 
 static void load_config(void)
@@ -180,34 +194,65 @@ static void load_config(void)
     lstrcatA(ini, "peggle-pad.ini");
 
     if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES) {
+        /* Written in Windows-1252 (what GetPrivateProfileString reads). The
+           settings a player might touch come first. */
         FILE *f = fopen(ini, "w");
         if (f) {
-            fputs("; peggle-pad settings. Coordinates are in the game's 800x600 space.\n"
+            fputs("; peggle-pad " PP_VERSION ": innstillinger for kontrollerst\xf8tte i Peggle Deluxe og Peggle Nights.\n"
+                  "; Endre en verdi, lagre fila og start spillet p\xe5 nytt. 1 = p\xe5, 0 = av.\n"
+                  "; Slett fila for \xe5 f\xe5 standardverdiene tilbake (den lages p\xe5 nytt neste gang spillet starter).\n"
+                  "; Loggen fra siste start ligger ved siden av: peggle-pad.log\n"
+                  "\n"
                   "[pad]\n"
+                  "; ---------- Bilde ----------\n"
+                  "; Egen visning: skarp oppskalering til hele skjermen, uskarpe sider i stedet for svarte\n"
+                  "; striper, jevn bildeflyt. 0 = spillets eget bilde (foresl\xe5tt p\xe5 Steam-boksen / Steam Deck).\n"
+                  "Presenter=1\n"
+                  "; Rammel\xf8st vindu like stort som skjermen. 0 = vanlig vindu med st\xf8rrelsen under.\n"
+                  "Borderless=1\n"
+                  "; Vindusst\xf8rrelse n\xe5r Borderless=0 (0 = la spillet bestemme).\n"
+                  "WindowWidth=0\n"
+                  "WindowHeight=0\n"
+                  "; Vent p\xe5 skjermens oppfriskning: jevn bildeflyt uten riving. 0 = av.\n"
+                  "VSync=1\n"
+                  "\n"
+                  "; ---------- Kontroller-UI ----------\n"
+                  "; Lysende ramme rundt valgt knapp og knappehint med Xbox-symboler. 0 = av.\n"
+                  "Overlay=1\n"
+                  "; Skjul musepekeren mens kontrolleren brukes (den kommer tilbake n\xe5r musa beveges).\n"
+                  "HideCursor=1\n"
+                  "\n"
+                  "; ---------- Annet ----------\n"
+                  "; Hvor mange ganger raskere lasteskjermen g\xe5r. 1 = som originalen.\n"
+                  "LoadSpeed=20\n"
+                  "; Steam-overlegget i spillet (Shift+Tab, varsler, Steams FPS-teller). 0 = av, 1 = p\xe5.\n"
+                  "SteamOverlay=0\n"
+                  "\n"
+                  "; ---------- Sikting (for spesielt interesserte) ----------\n"
+                  "; Hvor fort kanonen dreier med venstre stikke, i grader per sekund.\n"
+                  "AimDegPerSec=120\n"
+                  "; Fart mens LT eller RT holdes inne (0.25 = en firedel).\n"
+                  "SlowFactor=0.25\n"
+                  "; Ett trykk p\xe5 LB/RB eller styrekorset, i grader, og farten n\xe5r knappen holdes inne.\n"
+                  "StepDeg=0.2\n"
+                  "StepRepeatDegPerSec=4\n"
+                  "; Hvor langt stikka m\xe5 f\xf8res f\xf8r den virker (0 til 1).\n"
+                  "Deadzone=0.30\n"
+                  "; Fart p\xe5 den frie pekeren med h\xf8yre stikke (spillpiksler per sekund).\n"
+                  "MenuCursorSpeed=700\n"
+                  "\n"
+                  "; ---------- Teknisk (trenger normalt ikke endres) ----------\n"
+                  "; Kanonens midtpunkt og avstanden til siktepunktet, i spillets 800x600-koordinater.\n"
                   "CannonX=400\n"
                   "CannonY=80\n"
                   "Radius=260\n"
+                  "; Ytterste vinkler kanonen kan dreies til (0 = rett ned).\n"
                   "MinAngle=-88\n"
                   "MaxAngle=88\n"
-                  "AimDegPerSec=120\n"
-                  "SlowFactor=0.25\n"
-                  "StepDeg=0.2\n"
-                  "StepRepeatDegPerSec=4\n"
-                  "Deadzone=0.30\n"
-                  "MenuCursorSpeed=700\n"
+                  "; Flytt ogs\xe5 den ekte musepekeren (spillet godtar bare klikk n\xe5r den er over vinduet).\n"
                   "MoveRealCursor=1\n"
-                  "; 0 = the picture keeps 4:3 inside the window, 1 = it is stretched to fill it\n"
-                  "Stretch=0\n"
-                  "; 1 = show the focus ring and button hints over the game, 0 = off\n"
-                  "Overlay=1\n"
-                  "; how much faster the game clock runs during the loading screen, 1 = original speed\n"
-                  "LoadSpeed=20\n"
-                  "; 1 = sharper upscaling and blurred sides instead of black bars (Windows), 0 = the game's own picture\n"
-                  "Presenter=1\n"
-                  "; 1 = borderless window as large as the monitor, 0 = a normal window (WindowWidth/WindowHeight set its size)\n"
-                  "Borderless=1\n"
-                  "; 1 = hide the mouse pointer while the controller is in use (it comes back when the mouse moves)\n"
-                  "HideCursor=1\n", f);
+                  "; 1 = bildet strekkes til hele vinduet i stedet for \xe5 beholde 4:3 (bare uten egen visning).\n"
+                  "Stretch=0\n", f);
             fclose(f);
         }
     }
@@ -235,8 +280,21 @@ static void load_config(void)
     cfg.window_h         = (int)RD("WindowHeight", "0");
     cfg.hide_cursor      = (int)RD("HideCursor", "1");
 #undef RD
-    logf_("config: cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f realcursor=%d stretch=%d",
-          cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone, cfg.move_real_cursor, cfg.stretch);
+    /* test switches, not in the written ini: [debug] NoD3D11=1 acts as if
+       Direct3D 11 could not be started (the game's own picture must remain) */
+    cfg.debug_no_d3d     = GetPrivateProfileIntA("debug", "NoD3D11", 0, ini);
+    /* [debug] LoseDevice=N: N seconds after the first picture, act once as if
+       the Direct3D device was lost (it must be rebuilt). RebuildFails=N:
+       then let that many rebuilds fail (the presenter must keep trying) */
+    cfg.debug_lose_s     = GetPrivateProfileIntA("debug", "LoseDevice", 0, ini);
+    cfg.debug_rebuild_fails = GetPrivateProfileIntA("debug", "RebuildFails", 0, ini);
+    logf_("config: presenter=%d borderless=%d vsync=%d overlay=%d hidecursor=%d loadspeed=%.0f realcursor=%d stretch=%d "
+          "cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f%s",
+          cfg.presenter, cfg.borderless, cfg.vsync, cfg.overlay, cfg.hide_cursor, cfg.load_speed, cfg.move_real_cursor,
+          cfg.stretch, cfg.cannon_x, cfg.cannon_y, cfg.radius, cfg.deadzone,
+          cfg.debug_no_d3d ? " [debug: NoD3D11]" : "");
+    if (cfg.debug_lose_s || cfg.debug_rebuild_fails)
+        logf_("config: [debug] LoseDevice=%d RebuildFails=%d", cfg.debug_lose_s, cfg.debug_rebuild_fails);
 }
 
 /* ---------- finding the game window ---------- */
@@ -1025,6 +1083,12 @@ static struct {
     int   gameplay, has_back, ntargets;
     int   hints;               /* HB_ flags for the menu hints */
     int   ring, rx, ry, rw, rh;   /* selected widget, game coords */
+    /* the selected widget itself, so that the presenter can follow it every
+       frame while it slides: its address and vtable (to check it is still
+       the same), its own size, and where the ring lies relative to it (a
+       list's line is below its top) */
+    DWORD ring_ptr, ring_vt;
+    int   ring_ww, ring_wh, ring_dx, ring_dy;
     DWORD last_input;          /* GetTickCount of the last controller input */
     short tr[MAX_TARGETS][4];  /* the screen's buttons (x y w h), to keep the hints off them */
 } g_hud;
@@ -1220,6 +1284,12 @@ static void overlay_update(HWND h, const TARGET *focus, int active, DWORD last_i
         g_hud.tr[i][2] = (short)g_targets[i].w; g_hud.tr[i][3] = (short)g_targets[i].h;
     }
     g_hud.ring = g_ov.ring; g_hud.rx = g_ov.rx; g_hud.ry = g_ov.ry; g_hud.rw = g_ov.rw; g_hud.rh = g_ov.rh;
+    g_hud.ring_ptr = 0;
+    if (focus && rd(focus->ptr, &g_hud.ring_vt, 4)) {
+        g_hud.ring_ptr = focus->ptr;
+        g_hud.ring_ww = focus->w; g_hud.ring_wh = focus->h;
+        g_hud.ring_dx = g_ov.rx - focus->x; g_hud.ring_dy = g_ov.ry - focus->y;
+    }
     g_hud.last_input = last_input;
     LeaveCriticalSection(&g_ov_lock);
 }
@@ -1324,7 +1394,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
     PAD_STATE st;
     WORD prev = 0;
     double aim_deg = 0;   /* 0 = straight down, positive = to the right */
-    int aim_active = 0, prev_step = 0, was_gameplay = -1;
+    int aim_active = 0, prev_step = 0, was_gameplay = -1, had_pad = 0;
     double step_held = 0;
     DWORD next_aim_log = 0, next_scan = 0, next_present = 0;
     DWORD focus = 0;          /* widget the menu focus is on, 0 = none */
@@ -1338,7 +1408,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
     GetModuleFileNameA(NULL, path, MAX_PATH);
     if (!g_log) open_log("a");
-    logf_("pad: running in %s (pid %lu)", path, GetCurrentProcessId());
+    logf_("pad: peggle-pad %s running in %s (pid %lu)", PP_VERSION, path, GetCurrentProcessId());
 
     if (!load_xinput()) return 0;
     load_config();
@@ -1371,6 +1441,10 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
         h = game_window(ms);
         have_pad = read_pad(&st, ms);
+        /* a controller just connected: read the screen first, so that a
+           button already down in its first state lands on the right button */
+        if (have_pad && !had_pad) next_scan = ms;
+        had_pad = have_pad;
         if (!h) { prev = 0; continue; }
 
         if ((int)(ms - next_scan) >= 0) {
@@ -1604,7 +1678,9 @@ static DWORD WINAPI pad_thread(LPVOID unused)
         if (pressed & BTN_X)  { g_rbutton = 1; send_mouse(h, WM_RBUTTONDOWN); }
         if (released & BTN_X) { g_rbutton = 0; send_mouse(h, WM_RBUTTONUP); }
         /* B = the screen's own back button. Start = the Menu button while
-           playing, otherwise the same as B. */
+           playing, otherwise the same as B. Back (View) is what many players
+           try first for "back" and "menu": B in menus, Start while playing. */
+        if (pressed & BTN_BACK) pressed = (pressed & ~BTN_BACK) | (g_gameplay ? BTN_START : BTN_B);
         if (pressed & (BTN_B | BTN_START)) {
             TARGET *t = NULL;
             if (g_gameplay) {
@@ -1705,7 +1781,7 @@ static DWORD WINAPI shell_thread(LPVOID unused)
     (void)unused;
     open_log("w");
     GetModuleFileNameA(NULL, path, MAX_PATH);
-    logf_("peggle-pad loaded in the shell %s (pid %lu)", path, GetCurrentProcessId());
+    logf_("peggle-pad %s loaded in the shell %s (pid %lu)", PP_VERSION, path, GetCurrentProcessId());
     {
         char v[8];
         if (GetEnvironmentVariableA("SteamNoOverlayUIDrawing", v, sizeof v))
@@ -1717,6 +1793,11 @@ static DWORD WINAPI shell_thread(LPVOID unused)
         DWORD q[2] = { find_game_child(), 0 };
         if (q[0]) EnumWindows(has_window_cb, (LPARAM)q);
         if (q[0] && q[1]) {
+            char ini[MAX_PATH];
+            lstrcpyA(ini, g_dir);
+            lstrcatA(ini, "peggle-pad.ini");
+            /* test switch: [debug] NoInject=1 acts as if loading into the game failed */
+            if (GetPrivateProfileIntA("debug", "NoInject", 0, ini)) { logf_("shell: [debug] NoInject=1, not loading into the game"); break; }
             if (inject(q[0])) {
                 /* the game process writes the rest of the log */
                 if (g_log) { fclose(g_log); g_log = NULL; }
@@ -1735,6 +1816,35 @@ static DWORD WINAPI shell_thread(LPVOID unused)
 /* The presenter needs the game in its windowed mode (we make that window
    borderless ourselves). The game reads this setting when it starts, which
    is after the shell has loaded us. */
+/* Before we change the game's own settings the first time, their values are
+   kept in HKCU\Software\peggle-pad\<game> (Orig<name>; the DWORD 0xffffffff
+   in OrigMissing<name> when the game had none), so that install.ps1
+   -Uninstall can put them back: ScreenMode (we set windowed) and
+   WaitForVSync (the game saves 1 at exit while we run it). install.ps1
+   records them at install time already; this covers a manual copy. Values
+   that are recorded are never overwritten. */
+static void record_original(const char *game, const char *value)
+{
+    char key[128], orig[64];
+    HKEY src, dst;
+    DWORD v = 0, n = sizeof v, type = 0, had;
+    wsprintfA(key, "Software\\peggle-pad\\%s", game);
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &dst, NULL) != ERROR_SUCCESS)
+        return;
+    wsprintfA(orig, "Orig%s", value);
+    if (RegQueryValueExA(dst, orig, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+        wsprintfA(key, "Software\\Steam\\%s", game);
+        had = RegOpenKeyExA(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE, &src) == ERROR_SUCCESS;
+        if (had) {
+            had = RegQueryValueExA(src, value, NULL, &type, (BYTE*)&v, &n) == ERROR_SUCCESS && type == REG_DWORD;
+            RegCloseKey(src);
+        }
+        if (!had) v = 0xffffffff;   /* not there: uninstall deletes it again */
+        RegSetValueExA(dst, orig, 0, REG_DWORD, (const BYTE*)&v, sizeof v);
+    }
+    RegCloseKey(dst);
+}
+
 static void force_windowed(const char *shell_exe)
 {
     char ini[MAX_PATH], key[128], name[64], *dot, *slash;
@@ -1744,10 +1854,21 @@ static void force_windowed(const char *shell_exe)
     slash = strrchr(ini, '\\');
     if (slash) slash[1] = 0;
     lstrcatA(ini, "peggle-pad.ini");
-    if (!GetPrivateProfileIntA("pad", "Presenter", 1, ini)) return;
     lstrcpynA(name, shell_exe, sizeof name);
     dot = strrchr(name, '.');
     if (dot) *dot = 0;
+    if (lstrcmpiA(name, "Peggle") && lstrcmpiA(name, "PeggleNights")) return;   /* not a game we know */
+    record_original(name, "ScreenMode");
+    record_original(name, "WaitForVSync");
+    if (!GetPrivateProfileIntA("pad", "Presenter", 1, ini)) return;
+    {
+        /* Without Direct3D 11 the presenter cannot run: leave the game's own
+           screen mode alone then (SearchPath: no loading inside DllMain) */
+        char p[MAX_PATH], *fp;
+        if (GetPrivateProfileIntA("debug", "NoD3D11", 0, ini) ||
+            !SearchPathA(NULL, "d3d11.dll", NULL, MAX_PATH, p, &fp) ||
+            !SearchPathA(NULL, "d3dcompiler_47.dll", NULL, MAX_PATH, p, &fp)) return;
+    }
     wsprintfA(key, "Software\\Steam\\%s", name);   /* Peggle, PeggleNights */
     if (RegOpenKeyExA(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
         RegSetValueExA(k, "ScreenMode", 0, REG_DWORD, (const BYTE*)&zero, sizeof zero);

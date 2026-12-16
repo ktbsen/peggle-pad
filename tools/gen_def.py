@@ -19,3 +19,5 @@ for s in sorted(real.DIRECTORY_ENTRY_EXPORT.symbols, key=lambda s: s.ordinal):
     name = s.name.decode()
     if name in ws2_names:
         print(f"    {name} = ws2_32.{name} @{s.ordinal}")
+# our own marker: the installer and the log tell our wsock32.dll apart by it (and by the version resource)
+print("    PegglePadVersion @3000")

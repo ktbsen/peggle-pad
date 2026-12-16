@@ -49,3 +49,4 @@ EXPORTS
     __WSAFDIsSet = ws2_32.__WSAFDIsSet @151
     WEP = ws2_32.WEP @500
     WSApSetPostRoutine = ws2_32.WSApSetPostRoutine @1000
+    PegglePadVersion @3000

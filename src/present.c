@@ -114,24 +114,29 @@ static const char SHADERS[] =
 "cbuffer O : register(b1) {\n"
 "  float4 o_box;  /* ring: centre x y, half size x y (output pixels) */\n"
 "  float4 o_par;  /* ring: corner radius, half line width, glow radius, overall alpha */\n"
-"  float4 o_fx;   /* ring: glow strength (pulse) */\n"
+"  float4 o_fx;   /* ring: glow strength (pulse), light inside */\n"
 "  float4 o_dst;  /* hints: x y w h of the texture on the output */\n"
 "};\n"
 "Texture2D t2 : register(t2);\n"
 "float sdrr(float2 p, float2 h, float r) {\n"
 "  float2 q = abs(p) - h + r; return length(max(q, 0)) + min(max(q.x, q.y), 0) - r; }\n"
+/* The ring, back to front (premultiplied): a warm glow outside, a dark band
+   hugging both sides of the line (so that it reads on gold, yellow and
+   white buttons as well as on dark ones), the light line itself, and a
+   little light added inside. */
 "float4 ps_ring(V i) : SV_Target {\n"
 "  float d = sdrr(i.p.xy - o_box.xy, o_box.zw, o_par.x);\n"
-"  float core = saturate(o_par.y - abs(d) + 0.5);\n"
-"  float g = o_par.z;\n"
-"  float outer = d > 0 ? exp(-d * d / (g * g)) : 0;\n"
-"  float inner = d < 0 ? exp(-d * d / (0.16 * g * g)) : 0;\n"
-"  float glow = (0.80 * outer + 0.30 * inner) * o_fx.x * (1 - core);\n"
-"  /* a faint dark edge just outside the line keeps it readable on bright buttons */\n"
-"  float e = (d - 2.2 * o_par.y) / (1.4 * o_par.y);\n"
-"  float rim = d > 0 ? 0.30 * exp(-e * e) * (1 - core) * (1 - glow) : 0;\n"
-"  float3 c = float3(1.0, 0.96, 0.84) * core + float3(1.0, 0.78, 0.34) * glow;\n"
-"  return float4(c, core + glow + rim) * o_par.w; }\n"
+"  float w = o_par.y, g = o_par.z;\n"
+"  float core = saturate(w - abs(d) + 0.5);\n"
+"  float go = max(d - w, 0) / g;\n"
+"  float glow = d > w ? 0.85 * exp(-go * go) * o_fx.x : 0;\n"
+"  float e = max(abs(d) - w, 0) / (1.25 * w);\n"
+"  float band = 0.66 * exp(-e * e) * (1 - core);\n"
+"  float3 c = float3(1.0, 0.80, 0.36) * glow; float a = glow;\n"
+"  c *= 1 - band; a = band + a * (1 - band);\n"
+"  c = float3(1.0, 0.97, 0.88) * core + c * (1 - core); a = core + a * (1 - core);\n"
+"  if (d < -w) c += o_fx.y * saturate((-d - w) / (3 * w));\n"
+"  return float4(c, a) * o_par.w; }\n"
 "float4 ps_hud(V i) : SV_Target {\n"
 "  return t2.Sample(lin, (i.p.xy - o_dst.xy) / o_dst.zw) * o_par.w; }\n";
 
@@ -161,8 +166,38 @@ static struct {
     ID3D11Query *q_dis[4], *q_a[4], *q_b[4];   /* GPU time of the controller UI */
     int q_i;
     int out_w, out_h;
-    int have_frame;
+    int rebuilds;      /* device rebuilds in a row that did not get to a picture */
 } P;
+
+static void hud_release(void);   /* the hint texture (below) */
+
+#define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown*)(p)); (p) = NULL; } } while (0)
+
+/* Lets go of the device and everything made on it (main thread). The next
+   picture builds it all again: after a lost device (driver reset, display
+   sleep, GPU change) or a failed resize. */
+static void present_release(void)
+{
+    if (P.ctx) { ID3D11DeviceContext_ClearState(P.ctx); ID3D11DeviceContext_Flush(P.ctx); }
+    hud_release();
+    for (int i = 0; i < 4; i++) { RELEASE(P.q_dis[i]); RELEASE(P.q_a[i]); RELEASE(P.q_b[i]); }
+    for (int i = 0; i < 2; i++) { RELEASE(P.blur_srv[i]); RELEASE(P.blur_rtv[i]); RELEASE(P.blur_tex[i]); }
+    RELEASE(P.blend); RELEASE(P.cb); RELEASE(P.cb_ui); RELEASE(P.samp);
+    RELEASE(P.vs); RELEASE(P.ps_copy); RELEASE(P.ps_blur); RELEASE(P.ps_final); RELEASE(P.ps_ring); RELEASE(P.ps_hud);
+    RELEASE(P.game_srv); RELEASE(P.game_tex); RELEASE(P.back);
+    if (P.sc) {
+        ULONG left = IDXGISwapChain_Release(P.sc);
+        P.sc = NULL;
+        if (left) logf_("present: the swap chain still has %lu other users after release", left);
+    }
+    RELEASE(P.ctx);
+    if (P.dev) {
+        ULONG left = ID3D11Device_Release(P.dev);
+        P.dev = NULL;
+        if (left) logf_("present: the device still has %lu other users after release", left);
+    }
+    P.out_w = P.out_h = 0; P.q_i = 0;
+}
 
 static ID3DBlob *compile(D3DCompile_t comp, const char *entry, const char *target)
 {
@@ -202,6 +237,15 @@ static int present_init(HWND h, int w, int ht)
     ID3DBlob *b;
     HRESULT hr;
 
+    if (cfg.debug_no_d3d) { logf_("present: [debug] NoD3D11=1, acting as if Direct3D 11 were missing"); return 0; }
+    {
+        static int failed;
+        if (P.rebuilds && failed < cfg.debug_rebuild_fails) {
+            failed++;
+            logf_("present: [debug] RebuildFails, this rebuild fails (%d of %d)", failed, cfg.debug_rebuild_fails);
+            return 0;
+        }
+    }
     if (!create || !comp) { logf_("present: d3d11.dll or d3dcompiler_47.dll is missing"); return 0; }
 
     ZeroMemory(&sd, sizeof sd);
@@ -308,16 +352,20 @@ static int present_init(HWND h, int w, int ht)
     return 1;
 }
 
-static void present_resize(int w, int ht)
+static int present_resize(int w, int ht)
 {
+    HRESULT hr;
     if (P.back) { ID3D11RenderTargetView_Release(P.back); P.back = NULL; }
-    ID3D11DeviceContext_OMSetRenderTargets(P.ctx, 0, NULL, NULL);
-    if (FAILED(IDXGISwapChain_ResizeBuffers(P.sc, 0, w, ht, DXGI_FORMAT_UNKNOWN, 0)) || !make_backbuffer_view()) {
-        logf_("present: resize to %dx%d failed", w, ht);
-        return;
+    ID3D11DeviceContext_ClearState(P.ctx);
+    ID3D11DeviceContext_Flush(P.ctx);
+    hr = IDXGISwapChain_ResizeBuffers(P.sc, 0, w, ht, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr) || !make_backbuffer_view()) {
+        logf_("present: resize to %dx%d failed (%08lx)", w, ht, hr);
+        return 0;
     }
     P.out_w = w; P.out_h = ht;
     logf_("present: output is now %dx%d", w, ht);
+    return 1;
 }
 
 /* copy the game's finished picture into our texture (game thread) */
@@ -373,7 +421,7 @@ static void fit_picture(int w, int ht, int *x0, int *y0, int *x1, int *y1)
     *x1 = *x0 + pw; *y1 = *y0 + ph;
 }
 
-static struct { int frames, gpu_n; DWORD since; double copy_ms, draw_ms, cpu_ms, gpu_ms, gpu_max; } g_stat;
+static struct { int frames, gpu_n, repaints; DWORD since; double copy_ms, draw_ms, cpu_ms, gpu_ms, gpu_max; } g_stat;
 
 /* ---------- controller UI in our own picture ----------
  *
@@ -431,8 +479,15 @@ static struct {
     int x, y, w, h;                               /* where it goes on the output */
     int column;                                   /* 1 = in the side area, 0 = inside the picture */
     float u;                                      /* scale it was built at */
-    int spot;                                     /* inside the picture: where it is now (hud_place) */
-} H;
+    int spot;                                     /* inside the picture: where it is now (hud_place), -1 = not yet */
+} H = { .spot = -1 };
+
+static void hud_release(void)
+{
+    RELEASE(H.srv);
+    RELEASE(H.tex);
+    H.kind = 0; H.out_w = H.out_h = 0;
+}
 
 /* Inside the picture (no side areas, e.g. a 4:3 screen) the row of hints
    covers part of the game. It goes to whichever of six places along the top
@@ -444,7 +499,7 @@ static void hud_place(int x0, int y0, int x1, int y1, const short (*tr)[4], int 
     static const int order[6] = { 1, 4, 0, 2, 3, 5 };   /* bottom: 0 left 1 centre 2 right; top: 3 4 5 */
     float sh = 12 * H.u, m = 8 * H.u, s = (float)(x1 - x0) / cfg.game_w;
     float pw = H.w - 2 * sh, ph = H.h - 2 * sh;          /* the visible panel */
-    double best = 1e30;
+    double best = 1e30, cov[6];
     int spot = 1;
     for (int k = 0; k < 6; k++) {
         int c = order[k];
@@ -459,8 +514,12 @@ static void hud_place(int x0, int y0, int x1, int y1, const short (*tr)[4], int 
         }
         /* in a level the top edge has the score and the stage: keep to the bottom */
         if (gameplay && c >= 3) cover += 1e12;
+        cov[c] = cover;
         if (cover < best - 1) { best = cover; spot = c; }
     }
+    /* stay where it was unless the new place is clearly better (the screens
+       before and after often differ by a pixel or two of some button) */
+    if (H.spot >= 0 && H.spot < 6 && spot != H.spot && cov[H.spot] <= best * 1.25 + 0.03 * pw * ph) spot = H.spot;
     if (spot != H.spot) logf_("present: button hints moved inside the picture to the %s %s", spot < 3 ? "bottom" : "top",
                               spot % 3 == 0 ? "left" : spot % 3 == 1 ? "centre" : "right");
     H.spot = spot;
@@ -475,7 +534,41 @@ static struct {
     float cur[4], from[4], to[4];  /* ring rect in game coords: x y w h */
     double glide_t0;
     int have_ring;
+    DWORD ptr;                     /* the widget the ring is on */
+    float last[4];                 /* where its ring rect was last frame */
+    double still_t;                /* since when it has not moved */
+    unsigned scr_id, scr_pos;      /* the screen's buttons: which (sizes), and where */
+    double scr_still_t;            /* since when none of them has moved */
+    int wait;                      /* 1 = new screen: no ring until its buttons stop moving */
+    double wait_t0, pop_t0;        /* when the wait began; when the ring last appeared */
+    DWORD dw_ptr, dw_vt;           /* the widget the ring is drawn on (followed while fading out) */
+    int dw_ww, dw_wh, dw_dx, dw_dy;
+    float dw_last[2];
+    unsigned hp_id;                /* hints inside the picture: the screen their place was decided for */
+    int hp_done;                   /* 1 = placed for hp_id */
 } A;
+
+/* Where a widget is right now, in game coordinates (main thread, every
+   frame): its own position plus its parents'. 0 if it is no longer the
+   widget we were told about (other vtable or size, or hidden). Reading the
+   live position lets the ring sit on a button while it slides in. */
+static int live_widget_pos(DWORD w, DWORD vt, int ww, int wh, int *x, int *y)
+{
+    BYTE d[0x58];
+    DWORD p = w, parent, v = 0;
+    int ax = 0, ay = 0, r[4];
+    if (!w || !g_wm || !rd(w, &v, 4) || v != vt) return 0;
+    for (int i = 0; i < 10; i++) {
+        if (!rd(p, d, sizeof d)) return 0;
+        memcpy(r, d + 0x30, sizeof r);
+        memcpy(&parent, d + 0x14, 4);
+        if (p == w && (r[2] != ww || r[3] != wh || !d[0x54])) return 0;
+        ax += r[0]; ay += r[1];
+        if (!parent || parent == g_wm) { *x = ax; *y = ay; return 1; }
+        p = parent;
+    }
+    return 0;
+}
 
 /* --- a premultiplied float RGBA canvas --- */
 static float *cv;
@@ -876,9 +969,14 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     LARGE_INTEGER now;
     double t;
     float dt, c[16], s = (float)(x1 - x0) / cfg.game_w, u = P.out_h / 1080.0f;
-    int hints_on, kind;
-    static struct { int active, gameplay, has_back, hints, ring, ntargets; int r[4]; DWORD last_input; short tr[MAX_TARGETS][4]; } st;
-    static int shown_kind;
+    int hints_on, kind, want_ring, live, lx = 0, ly = 0;
+    unsigned scr_id, scr_pos;
+    float to[4];
+    static struct {
+        int active, gameplay, has_back, hints, ring, ntargets; int r[4]; DWORD last_input; short tr[MAX_TARGETS][4];
+        DWORD ring_ptr, ring_vt; int ring_ww, ring_wh, ring_dx, ring_dy;
+    } st;
+    static int shown_kind, prev_off[2];
     static DWORD kind_since;
     ID3D11ShaderResourceView *none = NULL;
 
@@ -896,7 +994,32 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     st.hints = g_hud.hints;
     st.r[0] = g_hud.rx; st.r[1] = g_hud.ry; st.r[2] = g_hud.rw; st.r[3] = g_hud.rh;
     memcpy(st.tr, g_hud.tr, sizeof st.tr);
+    st.ring_ptr = g_hud.ring_ptr; st.ring_vt = g_hud.ring_vt; st.ring_ww = g_hud.ring_ww; st.ring_wh = g_hud.ring_wh;
+    st.ring_dx = g_hud.ring_dx; st.ring_dy = g_hud.ring_dy;
     LeaveCriticalSection(&g_ov_lock);
+
+    /* The screen's buttons: which ones (their sizes, which do not change
+       while a dialog slides in) and where they are. A new screen gets no
+       ring until its buttons have stopped moving, and its hints inside the
+       picture get their place once, after that. */
+    scr_id = 2166136261u ^ (unsigned)st.ntargets ^ (st.gameplay ? 0x5a5a : 0);
+    scr_pos = 2166136261u;
+    for (int i = 0; i < st.ntargets && i < MAX_TARGETS; i++) {
+        scr_id = (scr_id ^ (unsigned)(st.tr[i][2] * 1021 + st.tr[i][3])) * 16777619u;
+        scr_pos = (scr_pos ^ (unsigned)(st.tr[i][0] * 1021 + st.tr[i][1])) * 16777619u;
+    }
+    if (scr_pos != A.scr_pos) { A.scr_pos = scr_pos; A.scr_still_t = t; }
+    if (scr_id != A.scr_id) {
+        A.scr_id = scr_id; A.scr_still_t = t;
+        if (!A.wait) { A.wait = 1; A.wait_t0 = t; }
+    }
+
+    /* the selected widget where it is in this very frame */
+    to[0] = (float)st.r[0]; to[1] = (float)st.r[1]; to[2] = (float)st.r[2]; to[3] = (float)st.r[3];
+    live = st.ring && live_widget_pos(st.ring_ptr, st.ring_vt, st.ring_ww, st.ring_wh, &lx, &ly);
+    if (live) { to[0] = (float)(lx + st.ring_dx); to[1] = (float)(ly + st.ring_dy); }
+    if (st.ring_ptr != A.ptr || memcmp(to, A.last, sizeof to)) A.still_t = t;
+    if (A.wait && ((t - A.still_t >= 0.12 && t - A.scr_still_t >= 0.12) || t - A.wait_t0 > 1.5)) A.wait = 0;
 
     /* hints: while the controller is in use; in a level only for a while after the last input */
     kind = st.gameplay ? HUD_GAME : HUD_MENU | st.hints;
@@ -906,28 +1029,67 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     hints_on = st.active && (st.gameplay || (H.srv && !H.column) ?
                              GetTickCount() - st.last_input < 4000 || GetTickCount() - kind_since < 4000 : 1) &&
                (st.gameplay || st.ntargets > 0);
-    if (hints_on && kind != H.kind && A.hint_a > 0.02f) hints_on = 0;   /* fade out, then switch */
+    /* the texture for a new set of hints is made once the old one has faded out */
+    if (hints_on && (kind == H.kind || A.hint_a <= 0.02f)) hud_layout(kind, x0, y0, x1, y1);
+    if (kind != H.kind || !H.srv) hints_on = 0;
+    if (H.srv && !H.column) {
+        /* inside the picture: the place is decided once per screen, after it
+           has settled, and only while the hints are not showing */
+        unsigned id = scr_id * 31u + (unsigned)kind;
+        if (id != A.hp_id) { A.hp_id = id; A.hp_done = 0; }
+        if (!A.hp_done && A.hint_a <= 0.02f && t - A.scr_still_t >= 0.3 && !A.wait) {
+            hud_place(x0, y0, x1, y1, st.tr, st.ntargets, st.gameplay);
+            A.hp_done = 1;
+            kind_since = GetTickCount();
+        }
+        if (!A.hp_done) hints_on = 0;
+    }
     A.hint_a = approach(A.hint_a, hints_on ? 1.0f : 0.0f, dt, hints_on ? 0.25f : 0.6f);
 
-    /* ring: glides to a new widget, fades in and out */
-    if (st.active && st.ring) {
-        float to[4] = { (float)st.r[0], (float)st.r[1], (float)st.r[2], (float)st.r[3] };
+    /* ring: glides to a newly selected widget, sits on a widget that moves,
+       fades in once a new screen has settled and out when it goes */
+    want_ring = st.active && st.ring && !A.wait;
+    if (want_ring) {
         if (!A.have_ring || A.ring_a <= 0.01f) {
             memcpy(A.cur, to, sizeof to); memcpy(A.from, to, sizeof to); memcpy(A.to, to, sizeof to);
             A.glide_t0 = t - 1;
+            A.pop_t0 = t;
+        } else if (live && st.ring_ptr == A.ptr && st.ring_dx == prev_off[0] && st.ring_dy == prev_off[1]) {
+            /* the same widget, moved by the game (sliding in): follow it
+               exactly, also in the middle of a glide */
+            float mx = to[0] - A.last[0], my = to[1] - A.last[1];
+            A.from[0] += mx; A.to[0] += mx; A.from[1] += my; A.to[1] += my;
+            if (to[2] != A.to[2] || to[3] != A.to[3]) { A.to[2] = to[2]; A.to[3] = to[3]; }
         } else if (memcmp(to, A.to, sizeof to)) {
             memcpy(A.from, A.cur, sizeof A.cur); memcpy(A.to, to, sizeof to);
             A.glide_t0 = t;
         }
         A.have_ring = 1;
     }
+    else if (A.ring_a > 0 && A.dw_ptr) {
+        /* fading out: stay on the widget it was on while that slides away,
+           and go quickly if it has gone */
+        int ox, oy;
+        if (live_widget_pos(A.dw_ptr, A.dw_vt, A.dw_ww, A.dw_wh, &ox, &oy)) {
+            float mx = (float)(ox + A.dw_dx) - A.dw_last[0], my = (float)(oy + A.dw_dy) - A.dw_last[1];
+            A.from[0] += mx; A.to[0] += mx; A.from[1] += my; A.to[1] += my;
+            A.dw_last[0] += mx; A.dw_last[1] += my;
+        } else A.dw_ptr = 0;
+    }
+    if (want_ring) {
+        /* the widget the ring is drawn on */
+        A.dw_ptr = live ? st.ring_ptr : 0; A.dw_vt = st.ring_vt; A.dw_ww = st.ring_ww; A.dw_wh = st.ring_wh;
+        A.dw_dx = st.ring_dx; A.dw_dy = st.ring_dy; A.dw_last[0] = to[0]; A.dw_last[1] = to[1];
+    }
+    A.ptr = st.ring_ptr; memcpy(A.last, to, sizeof to);
+    prev_off[0] = st.ring_dx; prev_off[1] = st.ring_dy;
     {
         float k = (float)((t - A.glide_t0) / 0.11);
         if (k > 1) k = 1;
         k = 1 - (1 - k) * (1 - k) * (1 - k);   /* ease out */
         for (int i = 0; i < 4; i++) A.cur[i] = A.from[i] + (A.to[i] - A.from[i]) * k;
     }
-    A.ring_a = approach(A.ring_a, (st.active && st.ring) ? 1.0f : 0.0f, dt, st.active && st.ring ? 0.12f : 0.18f);
+    A.ring_a = approach(A.ring_a, want_ring ? 1.0f : 0.0f, dt, want_ring ? 0.15f : (A.wait || !A.dw_ptr) ? 0.08f : 0.18f);
     if (A.ring_a <= 0) A.have_ring = 0;
 
     if (A.ring_a <= 0 && A.hint_a <= 0) return;
@@ -935,21 +1097,26 @@ static void draw_ui(int x0, int y0, int x1, int y1)
     ID3D11DeviceContext_OMSetRenderTargets(P.ctx, 1, &P.back, NULL);
 
     if (A.ring_a > 0) {
-        float off = 3.0f * s, hx = A.cur[2] * s / 2 + off, hy = A.cur[3] * s / 2 + off;
-        float cx = x0 + (A.cur[0] + A.cur[2] / 2) * s, cy = y0 + (A.cur[1] + A.cur[3] / 2) * s;
-        float rad = (hx < hy ? hx : hy) * 0.92f, glow = 13 * u, m;
-        float pulse = 0.80f + 0.20f * (float)sin(t * 2 * PI / 1.2);
+        /* appearing: it starts a little larger and settles onto the button */
+        float kp = (float)((t - A.pop_t0) / 0.22), pop;
+        float off, hx, hy, cx, cy, rad, glow = 14 * u, m;
+        float wave = (float)sin(t * 2 * PI / 1.2);
+        if (kp > 1) kp = 1;
+        pop = (1 - kp) * (1 - kp) * 9 * u;
+        off = 3.0f * s + pop;
+        hx = A.cur[2] * s / 2 + off; hy = A.cur[3] * s / 2 + off;
+        cx = x0 + (A.cur[0] + A.cur[2] / 2) * s; cy = y0 + (A.cur[1] + A.cur[3] / 2) * s;
+        rad = (hx < hy ? hx : hy) * 0.92f;
         if (rad > 40 * s) rad = 40 * s;   /* big panels: rounded corners, not a pill */
         ZeroMemory(c, sizeof c);
         c[0] = cx; c[1] = cy; c[2] = hx; c[3] = hy;
-        c[4] = rad; c[5] = 1.8f * u; c[6] = glow; c[7] = A.ring_a;
-        c[8] = pulse;
+        c[4] = rad; c[5] = 2.1f * u; c[6] = glow; c[7] = A.ring_a;
+        c[8] = 0.80f + 0.20f * wave;            /* glow pulse */
+        c[9] = 0.05f + 0.02f * wave;            /* light inside */
         m = glow * 3 + 4;
         ui_pass((int)(cx - hx - m), (int)(cy - hy - m), (int)(2 * (hx + m)), (int)(2 * (hy + m)), P.ps_ring, NULL, c);
     }
     if (A.hint_a > 0) {
-        hud_layout(kind, x0, y0, x1, y1);
-        if (H.srv && !H.column) hud_place(x0, y0, x1, y1, st.tr, st.ntargets, st.gameplay);
         if (H.srv) {
             float e = A.hint_a * A.hint_a * (3 - 2 * A.hint_a);
             ZeroMemory(c, sizeof c);
@@ -966,6 +1133,11 @@ static void draw_frame(void)
 {
     float c[12];
     int x0, y0, x1, y1;
+    /* Start every frame from the default pipeline state. Something hooking
+       Present (Steam's overlay, recorders) may leave its own blend,
+       rasterizer or scissor state behind, and every pass below sets all
+       that it relies on from there. */
+    ID3D11DeviceContext_ClearState(P.ctx);
     fit_picture(P.out_w, P.out_h, &x0, &y0, &x1, &y1);
     ZeroMemory(c, sizeof c);
     c[0] = (float)x0; c[1] = (float)y0; c[2] = (float)x1; c[3] = (float)y1;
@@ -1008,20 +1180,53 @@ static void draw_frame(void)
 }
 
 /* tell the game where its picture is, so that the mouse lands right */
+/* what the window and the mouse source rect were before we changed them, so
+   that they can be put back if the presenter has to give up */
+static struct { int saved; LONG style, exstyle; RECT wr; } g_win0;
+static struct { int saved; int r[4]; DWORD wm; } g_mouse0;
+
 static void set_mouse_rect(int x0, int y0, int x1, int y1)
 {
-    int want[4] = { x0, y0, x1 - x0, y1 - y0 }, have[4];
+    int want[4] = { x0, y0, x1 - x0, y1 - y0 }, have[4], src[4];
     SIZE_T put;
-    if (!g_wm || !rd(g_wm + 0xcc, have, sizeof have) || !memcmp(want, have, sizeof want)) return;
+    if (!g_wm || !rd(g_wm + 0xcc, src, sizeof src) || !memcmp(want, src, sizeof want)) return;
     /* only when the layout is the one we know: dest rect (0,0,800,600) right before it */
     if (!rd(g_wm + 0xbc, have, sizeof have) || have[0] || have[1] || have[2] != cfg.game_w || have[3] != cfg.game_h) return;
+    if (!g_mouse0.saved || g_mouse0.wm != g_wm) { memcpy(g_mouse0.r, src, sizeof src); g_mouse0.wm = g_wm; g_mouse0.saved = 1; }
     WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_wm + 0xcc), want, sizeof want, &put);
+}
+
+/* The presenter gave up: the game's own picture is back, in the window the
+   game made. Put back its style and size, and the game's mouse source rect. */
+static void undo_window(HWND h)
+{
+    SIZE_T put;
+    if (g_win0.saved) {
+        g_win0.saved = 0;
+        SetWindowLongA(h, GWL_STYLE, g_win0.style);
+        SetWindowLongA(h, GWL_EXSTYLE, g_win0.exstyle);
+        SetWindowPos(h, NULL, g_win0.wr.left, g_win0.wr.top, g_win0.wr.right - g_win0.wr.left, g_win0.wr.bottom - g_win0.wr.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        logf_("present: window put back as the game made it (%ldx%ld)", g_win0.wr.right - g_win0.wr.left,
+              g_win0.wr.bottom - g_win0.wr.top);
+    }
+    if (g_mouse0.saved && g_mouse0.wm == g_wm && g_wm) {
+        g_mouse0.saved = 0;
+        WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_wm + 0xcc), g_mouse0.r, sizeof g_mouse0.r, &put);
+        logf_("present: the game's mouse area put back (%d,%d %dx%d)", g_mouse0.r[0], g_mouse0.r[1], g_mouse0.r[2], g_mouse0.r[3]);
+    }
 }
 
 static void fit_window(HWND h)
 {
     RECT cr;
     GetClientRect(h, &cr);
+    if (!g_win0.saved && (cfg.borderless || (cfg.window_w > 0 && cfg.window_h > 0))) {
+        g_win0.style = GetWindowLongA(h, GWL_STYLE);
+        g_win0.exstyle = GetWindowLongA(h, GWL_EXSTYLE);
+        GetWindowRect(h, &g_win0.wr);
+        g_win0.saved = 1;
+    }
     if (cfg.borderless) {
         MONITORINFO mi;
         mi.cbSize = sizeof mi;
@@ -1063,24 +1268,119 @@ static HWND   g_present_hwnd;
 static volatile DWORD g_primary;      /* the game's primary surface, refreshed by the pad thread */
 static int    g_present_failed, g_pacing_done;
 
+#define SHOW_OFF  0    /* the presenter cannot work: the game shows its own picture from now on */
+#define SHOW_DONE 1    /* shown (or nothing to show): skip the game's own blit */
+#define SHOW_PASS (-1) /* not this time: let the game's blit run (it sees a lost surface and restores it) */
+
+/* Our Direct3D 11 context is used from two threads: the game's main thread
+   (in its Blt) and the repaint thread below. This lock keeps them apart. */
+static CRITICAL_SECTION g_d3d_lock;
+static volatile LONG g_d3d_lock_ready;
+static volatile DWORD g_game_frame_ms;   /* when the game last handed us a picture */
+
+static void d3d_lock_init(void)
+{
+    if (!g_d3d_lock_ready) { InitializeCriticalSection(&g_d3d_lock); g_d3d_lock_ready = 1; }
+}
+
+/* The game only draws when something on screen changes: a still dialog or
+   the pause menu gets 2 pictures a second. The controller UI (ring pulse,
+   fades, glides) would then move in jumps. This thread shows the last
+   picture again with fresh UI whenever the game has not drawn for 40 ms.
+   It never resizes (that needs the window's thread): wrong size = skip. */
+static DWORD WINAPI repaint_thread(LPVOID unused)
+{
+    int skipped = 0;
+    (void)unused;
+    logf_("present: repaint thread running");
+    for (;;) {
+        DWORD ms;
+        RECT cr;
+        Sleep(3);
+        ms = GetTickCount();
+        if (g_present_failed) break;
+        if (!g_presenter_on || ms - g_game_frame_ms < 40) continue;
+        if (!g_present_hwnd || IsIconic(g_present_hwnd) || !GetClientRect(g_present_hwnd, &cr)) continue;
+        if (!TryEnterCriticalSection(&g_d3d_lock)) continue;
+        if (P.dev && P.sc && P.back && P.game_tex && cr.right == P.out_w && cr.bottom == P.out_h) {
+            draw_frame();
+            /* errors (lost device) are left to the main thread's next Present */
+            IDXGISwapChain_Present(P.sc, cfg.vsync ? 1 : 0, 0);
+            g_frame_ms = GetTickCount();
+            g_stat.repaints++;
+        } else if (skipped++ < 3) {
+            logf_("present: repaint skipped (%ldx%ld, output %dx%d)", cr.right, cr.bottom, P.out_w, P.out_h);
+        }
+        LeaveCriticalSection(&g_d3d_lock);
+    }
+    return 0;
+}
+
+static int show_frame_locked(void *src);
+
 static int show_frame(void *src)
+{
+    int r, spins = 0;
+    /* Never block the game's thread for long: if the repaint thread were
+       stuck in a Present that waits for this thread's window messages, a
+       plain EnterCriticalSection would hang both. Skip the frame instead. */
+    while (!TryEnterCriticalSection(&g_d3d_lock)) {
+        if (++spins > 100) return SHOW_DONE;
+        Sleep(0 + (spins > 10));
+    }
+    r = show_frame_locked(src);
+    g_game_frame_ms = GetTickCount();
+    LeaveCriticalSection(&g_d3d_lock);
+    return r;
+}
+
+static int show_frame_locked(void *src)
 {
     static void *cached_src;
     static IDirectDrawSurface7 *s7;
     static LARGE_INTEGER freq;
+    static DWORD grab_fails, next_try;
     LARGE_INTEGER t0, t1, t2, t3;
     RECT cr;
+    HRESULT hr;
     DWORD ms = GetTickCount();
 
     GetClientRect(g_present_hwnd, &cr);
-    if (cr.right <= 0 || cr.bottom <= 0) return 1;   /* minimised: nothing to show */
+    if (cr.right <= 0 || cr.bottom <= 0) return SHOW_DONE;   /* minimised: nothing to show */
     if (!P.dev) {
-        if (!present_init(g_present_hwnd, cr.right, cr.bottom)) return 0;
-        QueryPerformanceFrequency(&freq);
+        if (P.rebuilds && (int)(ms - next_try) < 0) return SHOW_PASS;
+        if (!present_init(g_present_hwnd, cr.right, cr.bottom)) {
+            present_release();
+            /* never started: off (no Direct3D 11 here). After a lost device:
+               try again for a while, the game's own picture meanwhile */
+            if (!P.rebuilds) return SHOW_OFF;
+            /* A window that has had a flip-model swap chain never shows the
+               game's own Blt again (tested: releasing everything, toggling
+               WS_EX_LAYERED, hiding and showing the window). So after the
+               first picture, giving up would freeze the picture for good:
+               keep trying instead, every second, then every 5 seconds. */
+            ++P.rebuilds;
+            next_try = ms + (P.rebuilds > 8 ? 5000 : 1000);
+            if (P.rebuilds <= 8 || P.rebuilds % 12 == 0)
+                logf_("present: rebuilding failed, trying again (%d)", P.rebuilds);
+            return SHOW_PASS;
+        }
+        if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+        ZeroMemory(&g_stat, sizeof g_stat);   /* frames from before a rebuild must not count */
         g_stat.since = ms;
     }
-    if (cr.right != P.out_w || cr.bottom != P.out_h) present_resize(cr.right, cr.bottom);
-    if (!P.back) return 0;
+    if ((cr.right != P.out_w || cr.bottom != P.out_h) && !present_resize(cr.right, cr.bottom)) {
+        logf_("present: rebuilding the device after a failed resize");
+        present_release();
+        P.rebuilds++;
+        return SHOW_PASS;
+    }
+    if (!P.back) {
+        if (!g_presenter_on) return SHOW_OFF;
+        present_release();
+        P.rebuilds++;
+        return SHOW_PASS;
+    }
 
     if (src != cached_src) {
         if (s7) { IDirectDrawSurface7_Release(s7); s7 = NULL; }
@@ -1088,15 +1388,43 @@ static int show_frame(void *src)
         if (FAILED(IUnknown_QueryInterface((IUnknown*)src, &IID_IDirectDrawSurface7, (void**)&s7))) s7 = NULL;
         logf_("present: picture surface %p%s", src, s7 ? "" : " (no IDirectDrawSurface7)");
     }
-    if (!s7) return 0;
+    if (!s7) return SHOW_OFF;
 
     QueryPerformanceCounter(&t0);
-    if (!grab(s7)) return 0;
+    if (!grab(s7)) {
+        /* The surface could not be read (lost after a display change or
+           Alt+Tab, or busy). The game's own blit then reports the lost
+           surface to the game, which restores it; it is hidden behind our
+           swap chain, so nothing flashes. */
+        if (grab_fails++ % 500 == 0) logf_("present: the game's picture could not be read (%lu times), passing it on", grab_fails);
+        return SHOW_PASS;
+    }
+    if (grab_fails) { logf_("present: the game's picture can be read again (after %lu frames)", grab_fails); grab_fails = 0; }
     QueryPerformanceCounter(&t1);
     draw_frame();
     QueryPerformanceCounter(&t3);
-    IDXGISwapChain_Present(P.sc, cfg.vsync ? 1 : 0, 0);
+    hr = IDXGISwapChain_Present(P.sc, cfg.vsync ? 1 : 0, 0);
     QueryPerformanceCounter(&t2);
+    {
+        /* test switches ([debug] LoseDevice / OffAfter in the ini) */
+        static DWORD first;
+        static int lost_once;
+        if (!first) first = ms;
+        if (cfg.debug_lose_s && !lost_once && ms - first > (DWORD)cfg.debug_lose_s * 1000) {
+            lost_once = 1;
+            hr = DXGI_ERROR_DEVICE_REMOVED;
+            logf_("present: [debug] acting as if the device was lost");
+        }
+    }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        HRESULT why = ID3D11Device_GetDeviceRemovedReason(P.dev);
+        logf_("present: the Direct3D device was lost (%08lx, reason %08lx), building it again", hr, why);
+        present_release();
+        P.rebuilds++;
+        return SHOW_DONE;
+    }
+    P.rebuilds = 0;
     g_frame_ms = ms;
     g_presenter_on = 1;
 
@@ -1106,12 +1434,13 @@ static int show_frame(void *src)
     g_stat.draw_ms += (t2.QuadPart - t1.QuadPart) * 1000.0 / freq.QuadPart;
     if (ms - g_stat.since >= 10000) {
         logf_("present: %.1f frames/s, copy %.2f ms, draw %.2f ms, draw+wait %.2f ms per frame; "
-              "controller UI on the GPU %.3f ms (max %.3f)",
+              "controller UI on the GPU %.3f ms (max %.3f); %.1f/s more shown again while the game stood still",
               g_stat.frames * 1000.0 / (ms - g_stat.since), g_stat.copy_ms / g_stat.frames,
               g_stat.cpu_ms / g_stat.frames, g_stat.draw_ms / g_stat.frames,
-              g_stat.gpu_n > 0 ? g_stat.gpu_ms / g_stat.gpu_n : 0.0, g_stat.gpu_max);
+              g_stat.gpu_n > 0 ? g_stat.gpu_ms / g_stat.gpu_n : 0.0, g_stat.gpu_max,
+              g_stat.repaints * 1000.0 / (ms - g_stat.since));
         g_stat.frames = 0; g_stat.copy_ms = g_stat.draw_ms = g_stat.cpu_ms = g_stat.gpu_ms = g_stat.gpu_max = 0;
-        g_stat.gpu_n = 0; g_stat.since = ms;
+        g_stat.gpu_n = 0; g_stat.repaints = 0; g_stat.since = ms;
     }
     return 1;
 }
@@ -1245,10 +1574,28 @@ static HRESULT WINAPI hook_blt(void *self, RECT *dst, void *src, RECT *srcrect, 
 {
     if (!g_mouse_area_done) patch_mouse_area();   /* main thread: not inside the code being patched */
     if (src && (DWORD)(UINT_PTR)self == g_primary && !g_present_failed) {
-        if (show_frame(src)) return DD_OK;
-        g_present_failed = 1;
-        g_presenter_on = 0;
-        logf_("present: off, the game shows its own picture from here on");
+        int r = show_frame(src);
+        if (r == SHOW_DONE) return DD_OK;
+        if (r == SHOW_OFF) {
+            /* let go of the swap chain, or it would keep hiding what the game
+               blits into its window; the pad thread puts the window back */
+            EnterCriticalSection(&g_d3d_lock);
+            present_release();
+            g_present_failed = 1;
+            LeaveCriticalSection(&g_d3d_lock);
+            g_presenter_on = 0;
+            logf_("present: off, the game shows its own picture from here on");
+        }
+    }
+    if (g_present_failed && src && (DWORD)(UINT_PTR)self == g_primary) {
+        static int n;
+        HRESULT hr = g_orig_blt(self, dst, src, srcrect, flags, fx);
+        if (n < 3 || (FAILED(hr) && n < 20)) {
+            n++;
+            logf_("present: the game's own Blt to the window: %08lx (to %ld,%ld %ldx%ld)", (unsigned long)hr,
+                  dst ? dst->left : -1, dst ? dst->top : -1, dst ? dst->right - dst->left : 0, dst ? dst->bottom - dst->top : 0);
+        }
+        return hr;
     }
     return g_orig_blt(self, dst, src, srcrect, flags, fx);
 }
@@ -1260,7 +1607,8 @@ static void present_tick(HWND h)
     DWORD surf[3] = { 0, 0, 0 };
     RECT cr;
     int x0, y0, x1, y1;
-    if (!cfg.presenter || g_present_failed) return;
+    if (!cfg.presenter) return;
+    if (g_present_failed) { undo_window(h); return; }
     if (find_surfaces(surf) < 1) return;
     g_present_hwnd = h;
     g_primary = surf[0];
@@ -1274,10 +1622,24 @@ static void present_tick(HWND h)
             g_present_failed = 1;
             return;
         }
+        d3d_lock_init();   /* before the hook can run */
         g_orig_blt = (Blt_t)*slot;
         *slot = (void*)hook_blt;
         VirtualProtect(slot, 4, old, &old);
-        logf_("present: took over Blt of the game's surfaces (primary %08lx)", surf[0]);
+        {
+            HANDLE t = CreateThread(NULL, 0, repaint_thread, NULL, 0, NULL);
+            if (t) CloseHandle(t);
+        }
+        {
+            /* whose Blt we call on (ddraw's own, or a hook such as Steam's overlay) */
+            HMODULE m = NULL;
+            char mn[MAX_PATH] = "?", *b;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)g_orig_blt, &m) && m)
+                GetModuleFileNameA(m, mn, sizeof mn);
+            b = strrchr(mn, '\\');
+            logf_("present: took over Blt of the game's surfaces (primary %08lx, Blt was in %s)", surf[0], b ? b + 1 : mn);
+        }
     }
     if (P.dev && cfg.vsync && g_pacing_done >= 0) {
         /* Frame pacing. SexyAppBase (Deluxe 1.01; Nights has the same offsets, g_build):
@@ -1316,6 +1678,10 @@ static void present_tick(HWND h)
             g_pacing_done = -1;
         }
     }
+    /* the window and the mouse area are changed only once our picture is
+       shown: if Direct3D 11 cannot start, the game keeps its own window */
+    if (!g_presenter_on) return;
+    if (IsIconic(h)) return;   /* minimised: leave it so (resizing would undo it) */
     fit_window(h);
     GetClientRect(h, &cr);
     if (cr.right > 0 && cr.bottom > 0) {
