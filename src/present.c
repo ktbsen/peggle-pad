@@ -418,6 +418,7 @@ static int hud_items(int kind, HUDITEM *it)
         ADD(GL_DPAD, "Flytt"); ADD(GL_A, "Velg");
         if (kind & HB_PAGER) ADD(GL_LBRB, "Bla");
         if (kind & HB_BACK) ADD(GL_B, "Tilbake");
+        if (kind & HB_MENU) ADD(GL_START, "Meny");
     }
 #undef ADD
     return n;

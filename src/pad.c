@@ -1,4 +1,4 @@
-﻿/*
+/*
  * peggle-pad: gamepad (XInput) controls for Peggle Deluxe / Peggle Nights.
  *
  * Built as wsock32.dll and placed next to Peggle.exe.
@@ -485,6 +485,26 @@ static void find_wm(HWND h)
     if (!g_wm) logf_("ui: no widget manager found in the app object at %08lx", app);
 }
 
+/* The board's round Menu button (its first child), also while a dialog over
+   the board (character choice, end of level) keeps it out of the targets:
+   Start, and B on a screen with no way back, press it. ptr = 0: none. */
+static TARGET g_board_menu;
+
+static void board_menu_button(DWORD board)
+{
+    DWORD head, node, nd[3];
+    int count, bx, by, r[4];
+    BYTE fl[3];
+    if (!rd(board + 0x08, &head, 4) || !rd(board + 0x0c, &count, 4) || count <= 0 || count > 200) return;
+    if (!rd(head, &node, 4) || node == head || !rd(node, nd, sizeof nd)) return;
+    if (!rd(board + 0x30, &bx, 4) || !rd(board + 0x34, &by, 4) || !rd(nd[2] + 0x30, r, sizeof r) ||
+        !rd(nd[2] + 0x54, fl, 3)) return;
+    if (!(widget_class(nd[2]) & CLS_BUTTON) || !fl[0] || !fl[1] || fl[2] || r[2] > 80 || r[3] > 80) return;
+    ZeroMemory(&g_board_menu, sizeof g_board_menu);
+    g_board_menu.ptr = nd[2]; g_board_menu.x = bx + r[0]; g_board_menu.y = by + r[1];
+    g_board_menu.w = r[2]; g_board_menu.h = r[3]; g_board_menu.button = 1;
+}
+
 /* Reads the current screen: gameplay or menu, and the menu's buttons. */
 static void scan_ui(HWND h)
 {
@@ -549,8 +569,10 @@ static void scan_ui(HWND h)
                    slot (the end-of-level tally, "Try again"): the board keeps
                    the focus. Any visible widget on top of the board then
                    takes over, and the screen counts as a menu. */
+                g_board_menu.ptr = 0;
                 if (anchor && (widget_class(anchor) & CLS_BOARD)) {
                     int past = 0;
+                    board_menu_button(anchor);
                     for (int i = 0; i < count && node != head; i++) {
                         DWORD nd[3];
                         BYTE vis[2];
@@ -678,14 +700,25 @@ static int default_target(void);
 /* Buttons that had the selection when their screen lost it (a dialog came up
    on top). When the dialog closes and the same button is back, the selection
    goes back to it, as on a console: Options -> Back lands on Options again. */
-static DWORD g_mem_ptr[8], g_mem_ms[8];
+static TARGET g_mem[8];       /* .ptr = 0: empty */
+static DWORD  g_mem_ms[8];
+static TARGET g_last_ft;      /* copy of the selected target, kept by the pad loop */
 
-static void remember_focus(DWORD ptr, DWORD ms)
+/* Only the pointer would not do: the game frees and reuses widget memory, so a
+   new screen's button can have the address of an old one. The label and the
+   size have to match too. */
+static int same_widget(const TARGET *a, const TARGET *b)
+{
+    return a->ptr == b->ptr && a->w == b->w && a->h == b->h && !strcmp(a->label, b->label);
+}
+
+static void remember_focus(const TARGET *t, DWORD ms)
 {
     int i;
-    for (i = 0; i < 8; i++) if (g_mem_ptr[i] == ptr) break;
-    if (i == 8) { memmove(g_mem_ptr + 1, g_mem_ptr, 7 * sizeof *g_mem_ptr); memmove(g_mem_ms + 1, g_mem_ms, 7 * sizeof *g_mem_ms); i = 0; }
-    g_mem_ptr[i] = ptr; g_mem_ms[i] = ms;
+    if (!t->ptr) return;
+    for (i = 0; i < 8; i++) if (same_widget(&g_mem[i], t)) break;
+    if (i == 8) { memmove(g_mem + 1, g_mem, 7 * sizeof *g_mem); memmove(g_mem_ms + 1, g_mem_ms, 7 * sizeof *g_mem_ms); i = 0; }
+    g_mem[i] = *t; g_mem_ms[i] = ms;
 }
 
 static int start_target(DWORD ms)
@@ -693,9 +726,9 @@ static int start_target(DWORD ms)
     DWORD best_ms = 0;
     int best = -1;
     for (int j = 0; j < 8; j++) {
-        if (!g_mem_ptr[j] || ms - g_mem_ms[j] > 120000) continue;
+        if (!g_mem[j].ptr || ms - g_mem_ms[j] > 120000) continue;
         for (int i = 0; i < g_ntargets; i++)
-            if (g_targets[i].ptr == g_mem_ptr[j] && (best < 0 || g_mem_ms[j] > best_ms)) { best = i; best_ms = g_mem_ms[j]; }
+            if (same_widget(&g_targets[i], &g_mem[j]) && (best < 0 || g_mem_ms[j] > best_ms)) { best = i; best_ms = g_mem_ms[j]; }
     }
     return best >= 0 ? best : default_target();
 }
@@ -916,6 +949,7 @@ static struct {
 #define HB_BACK  1   /* B has a button to press */
 #define HB_PAGER 2   /* LB/RB turn pages */
 #define HB_EDIT  4   /* typing a name */
+#define HB_MENU  8   /* Start presses the board's Menu button behind a dialog */
 static struct {
     int   active;              /* the controller is connected and was the last input */
     int   gameplay, has_back, ntargets;
@@ -1104,7 +1138,7 @@ static void overlay_update(HWND h, const TARGET *focus, int active, DWORD last_i
     g_hud.active = active;
     g_hud.gameplay = g_gameplay;
     g_hud.has_back = g_ov.has_back;
-    g_hud.hints = (g_ov.has_back ? HB_BACK : 0) | (g_edit ? HB_EDIT : 0) |
+    g_hud.hints = (g_ov.has_back ? HB_BACK : 0) | (g_edit ? HB_EDIT : 0) | (g_board_menu.ptr ? HB_MENU : 0) |
                   (!g_edit && pager_target(0) ? HB_PAGER : 0);
     g_hud.ntargets = g_ntargets;
     for (int i = 0; i < g_ntargets; i++) {
@@ -1286,7 +1320,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
             }
             if (!g_gameplay && have_pad) {
                 ft = find_target(focus);
-                if (!ft && focus) remember_focus(focus, ms);
+                if (!ft && focus && g_last_ft.ptr == focus) remember_focus(&g_last_ft, ms);
                 if (g_ntargets > 0 && !free_cursor && (!ft || (auto_focus && ft != &g_targets[start_target(ms)]))) {
                     /* new screen: start on its main button, or back on the
                        button that opened the dialog that just closed. Screens
@@ -1310,6 +1344,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                 }
             }
             ft = (!g_gameplay && !free_cursor) ? find_target(focus) : NULL;
+            if (ft) g_last_ft = *ft;
             if (g_in_game && cfg.hide_cursor) subclass_game_window(h);
             {
                 /* the controller counts as in use until the real mouse moves */
@@ -1504,7 +1539,10 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                     if (!t && g_ntargets > 0 && g_targets[0].w <= 80) t = &g_targets[0];
                 }
             }
-            else t = back_target();
+            else if ((pressed & BTN_B) || !g_board_menu.ptr) t = back_target();
+            /* Start behind a dialog over the board (character choice, end of
+               level): the board's own Menu button, the way out of those */
+            if (!g_gameplay && !t && (pressed & BTN_START) && g_board_menu.ptr) t = &g_board_menu;
             if (t) {
                 double sx = g_cx, sy = g_cy;
                 logf_("pad: pressing the '%s' button", t->label);
