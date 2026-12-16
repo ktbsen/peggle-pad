@@ -59,7 +59,8 @@ From a command line: `powershell -ExecutionPolicy Bypass -File install.ps1 [-Uni
    ./install.sh
    ```
 
-4. Switch back to Game Mode and start the game from Steam as usual.
+4. Switch back to Game Mode and start the game from Steam as usual. If the controller moves a mouse pointer
+   instead, pick the **Gamepad** template in the game's controller settings.
 
 The script puts `wsock32.dll` in the game folder and tells Proton to use it. It does that by adding
 `"wsock32"="native,builtin"` to the game's own Wine prefix (`steamapps/compatdata/<app id>/pfx/user.reg`). This
@@ -155,6 +156,9 @@ Look in `peggle-pad.log` in the game folder first. It is written again on every 
   set the launch option above.
 - **The game doesn't start at all.** Start it from Steam, not by double-clicking the exe. If that doesn't help,
   uninstall and see if the original starts.
+- **The controller moves the mouse instead (Steam Deck, Steam Input).** Steam may use a mouse-and-keyboard layout for
+  these old games. In the game's controller settings in Steam, pick the **Gamepad** template. peggle-pad needs to see
+  a normal controller.
 - **The controller does nothing.** Look for `pad: controller connected` in the log. The controller must be an
   XInput controller (Xbox, or one that acts like one). With a PlayStation controller: turn on Steam Input for the game.
 - **Small window instead of full screen (Windows).** Look for `present:` in the log.
