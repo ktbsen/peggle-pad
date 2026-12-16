@@ -55,16 +55,55 @@ From a command line: `powershell -ExecutionPolicy Bypass -File install.ps1 [-Uni
 
 ### Steam Deck, Steam Machine, SteamOS, Bazzite and other Linux
 
-1. In Steam, **start each game once** and quit it. That creates the game's Proton folder.
-2. On a Steam Deck or a SteamOS/Bazzite box, switch to **Desktop Mode** (Steam menu → Power → Switch to Desktop).
-3. Unpack the release, open a terminal (Konsole) in that folder and run:
+First, in Steam, **start each game once** and quit it. That creates the game's Proton folder. Then install in one
+of two ways.
+
+#### Option A: in Desktop Mode
+
+1. On a Steam Deck or a SteamOS/Bazzite box, switch to **Desktop Mode** (Steam menu → Power → Switch to Desktop).
+2. Download and unpack the release, open a terminal (Konsole) in that folder and run:
 
    ```
    ./install.sh
    ```
 
-4. Switch back to Game Mode and start the game from Steam as usual. If the controller moves a mouse pointer
-   instead, pick the **Gamepad** template in the game's controller settings.
+3. Switch back to Game Mode and start the game from Steam.
+
+#### Option B: over SSH from another computer
+
+Handy for a box under the TV, or a Steam Deck you don't want to take out of Game Mode. The Deck or box can stay
+in Game Mode the whole time. Only the game itself must be closed.
+
+1. **Turn on SSH once** on the Deck or box. On a Steam Deck this needs Desktop Mode one time. Open Konsole, set a
+   password and start the SSH server:
+
+   ```
+   passwd
+   sudo systemctl enable --now sshd
+   ```
+
+   On Bazzite you can also run `ujust ssh enable`.
+2. On your own computer, unpack the release and copy the folder over. Use `deck@steamdeck.local` for a Steam Deck,
+   otherwise your user name and the box's host name or IP address:
+
+   ```
+   scp -r peggle-pad-1.1.0 deck@steamdeck.local:
+   ```
+
+3. Log in and run the installer:
+
+   ```
+   ssh deck@steamdeck.local
+   cd peggle-pad-1.1.0
+   ./install.sh
+   ```
+
+4. Start the game from Steam.
+
+To remove, run `./install.sh --uninstall` the same way.
+
+If the controller moves a mouse pointer instead of playing, pick the **Gamepad** template in the game's controller
+settings in Steam.
 
 The script puts `wsock32.dll` in the game folder and tells Proton to use it. It does that by adding
 `"wsock32"="native,builtin"` to the game's own Wine prefix (`steamapps/compatdata/<app id>/pfx/user.reg`). This
