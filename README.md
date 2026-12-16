@@ -6,9 +6,12 @@ Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres
 ## Status
 
 - **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
-- **Nivå 2, menynavigasjon** fra knapp til knapp: virker i hovedmenyen, dialoger og pausemenyen. Ikke alle skjermer er gått gjennom.
+- **Nivå 2, menynavigasjon** fra knapp til knapp: gått gjennom skjerm for skjerm med virtuell kontroller
+  (se tabellen i `CLAUDE.md`): Adventure, Quick Play, Duel, spillerdialogene, navn, Options, hjelp, Quit.
 - **Kontroller-UI i selve bildet:** en myk, glødende ramme som glir til knappen du velger, og knappehint med
-  Xbox-symboler og norske ord nederst til venstre (i sidefeltet på brede skjermer, ellers smått inne i bildet).
+  Xbox-symboler og norske ord nederst til venstre i sidefeltet på brede skjermer. Uten sidefelt (4:3-skjerm eller
+  lite vindu) legges en liten rad inne i bildet, på den kanten der den dekker færrest knapper, og den blekner etter 4 s.
+- **Ingen FPS-teller i bildet** (det var Steams, se under).
   I et brett blekner hintene etter 4 sekunder uten input. Uten egen visning (`Presenter=0`) brukes det gamle overlegget.
 - **Pekeren skjules** mens kontrolleren er i bruk, og kommer tilbake når musa beveges.
 - **Rask lasting:** lasteskjermen tar under ett sekund i stedet for ca. 12.
@@ -25,10 +28,19 @@ DLL-en ser selv om du er i en meny eller i et brett.
 
 | Knapp | Gjør |
 |---|---|
-| Styrekors eller venstre stikk | Hopper fra knapp til knapp. På en glidebryter endrer venstre/høyre verdien. |
+| Styrekors eller venstre stikk | Hopper fra knapp til knapp. På en glidebryter endrer venstre/høyre verdien. I en liste (spillerlisten) flytter opp/ned valgt linje. |
 | A | Velg |
-| B | Tilbake (trykker skjermens egen Back/Cancel/Done/OK-knapp) |
+| B | Tilbake (trykker skjermens egen Back/Cancel/No/Done-knapp, Main Menu, eller den runde knappen i hjørnet) |
+| LB / RB | Blar (pilene under brettbildene, Previous/Next i hjelpen). Vises som hint bare der det finnes sider. |
+| Start | I figurvalget og andre dialoger over brettet: åpner spillets meny (der finnes Main Menu). Ellers som B. |
 | Høyre stikk | Fri peker, for det som ikke er knapper |
+
+Hver skjerm starter på knappen som går videre (Play Now!, Continue, Next Level, Retry Level, OK ...), aldri på
+Quit, Yes, Leave, Delete eller Main Menu. Et «Er du sikker?»-spørsmål starter på No/Cancel. Når en dialog lukkes,
+går markeringen tilbake til knappen som åpnet den.
+
+**Navn** (ny spiller, navn i Duel): opp/ned bytter siste bokstav (A–Z), høyre legger til en bokstav, venstre
+sletter. A er ferdig (et tomt navn blir «SPILLER»), B avbryter. Hintene viser dette mens navnefeltet er åpent.
 
 ### I et brett
 
@@ -40,7 +52,7 @@ Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbo
 | LT eller RT (hold inne) | Sakte, presis dreiing med venstre stikk |
 | LB / RB, styrekors venstre/høyre | Dreier i bittesmå steg (hold inne for å gli sakte) |
 | A | Skyt / klikk |
-| X (hold inne) | Raskere tid |
+| X (hold inne) | Raskere tid (målt: spillet regner 7–8 ganger raskere, som høyre museknapp) |
 | Start | Åpner menyen (trykker Menu-knappen) |
 | Høyre stikk | Fri peker |
 
@@ -60,7 +72,13 @@ spillets Options hvis du går tilbake til originalen og vil ha spillets egen ful
 
 Innstillinger i `peggle-pad.ini`: `Presenter` (egen visning av/på), `Borderless` (0 = vanlig vindu, med
 `WindowWidth`/`WindowHeight`), `VSync`, `LoadSpeed`, `Overlay` (0 = ingen ramme eller hint), `HideCursor`
-(0 = pekeren vises alltid), og siktehastighetene.
+(0 = pekeren vises alltid), `SteamOverlay` (se under) og siktehastighetene.
+
+**FPS-telleren nede til venstre** kom ikke fra spillet, men fra Steam: Steams egen FPS-teller i spillet
+(Steam → Innstillinger → I spillet → «FPS-teller i spillet»), tegnet av `gameoverlayrenderer.dll` rett inn i
+spillets 800x600-bilde. DLL-en setter derfor miljøvariabelen `SteamNoOverlayUIDrawing=1` før skallet starter
+spillet, slik at Steam-overlegget ikke tegner noe i bildet (heller ikke varsler eller Shift+Tab-overlegget).
+`SteamOverlay=1` i ini-filen lar Steam-overlegget være på (med FPS-teller, hvis den er slått på i Steam).
 
 ## Bygge
 
