@@ -1,6 +1,6 @@
 # peggle-pad
 
-Play **Peggle Deluxe** and **Peggle Nights** from Steam with a controller, the way they played on the Xbox 360.
+Play **Peggle Deluxe** and **Peggle Nights** from Steam (and the free **Peggle World of Warcraft Edition**) with a controller, the way they played on the Xbox 360.
 Made for the couch: Steam Deck, a Steam Machine, a SteamOS or Bazzite box under the TV, Linux in Big Picture,
 or Windows. No mouse needed.
 
@@ -124,9 +124,9 @@ Over SSH from another computer. Handy for a box under the TV: it can stay in Gam
    Deck, otherwise your user name and the box's host name or IP address:
 
    ```
-   scp -r peggle-pad-1.1.0 deck@steamdeck.local:
+   scp -r peggle-pad-1.2.0 deck@steamdeck.local:
    ssh deck@steamdeck.local
-   cd peggle-pad-1.1.0
+   cd peggle-pad-1.2.0
    ./install.sh
    ```
 

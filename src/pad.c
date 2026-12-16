@@ -208,7 +208,7 @@ static void load_config(void)
            settings a player might touch come first. */
         FILE *f = fopen(ini, "w");
         if (f) {
-            fputs("; peggle-pad " PP_VERSION ": controller support for Peggle Deluxe and Peggle Nights (Steam).\n"
+            fputs("; peggle-pad " PP_VERSION ": controller support for Peggle Deluxe, Peggle Nights and Peggle World of Warcraft Edition.\n"
                   "; Change a value, save the file and restart the game. 1 = on, 0 = off.\n"
                   "; Delete this file to get the defaults back (it is written again the next time the game starts).\n"
                   "; The log from the last start is next to it: peggle-pad.log\n"
