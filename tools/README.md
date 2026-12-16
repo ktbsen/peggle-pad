@@ -9,5 +9,3 @@ Developer tools. Nothing here is needed to play.
   (`vpad.py` on Windows, `vpad_linux.py` on Linux/SteamOS), screenshot series, widget-tree dumps and small
   helpers that read or poke the running game. They were written for one test PC, so some have its Steam
   library path (`D:\SteamLibrary`) written in. Change it to yours.
-
-How they are used is described (in Norwegian) in `CLAUDE.md`, under "Teste uten å holde kontrolleren".

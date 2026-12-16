@@ -4,8 +4,7 @@ Play **Peggle Deluxe** and **Peggle Nights** from Steam with a controller, the w
 Made for the couch: Steam Deck, a Steam Machine, a SteamOS or Bazzite box under the TV, Linux in Big Picture,
 or Windows. No mouse needed.
 
-I made this so my kids could play Peggle on the Steam box under our TV, from the sofa, like we used to on the
-Xbox 360. If you want the same, here it is. It's a hobby project: bug reports and ideas are welcome, but I can't
+I made this so we could play Peggle on the TV like we did back in the 360 days. If you want the same, here it is. It's a hobby project: bug reports and ideas are welcome, but I can't
 promise fixes. — Kay
 
 peggle-pad is one small file (`wsock32.dll`) that goes in the game folder. The game's own files are not changed.
@@ -205,9 +204,7 @@ Change a value and restart the game. Delete the file to get the defaults back.
   the hint window as an opaque window over the game. Gamescope scales the game's own picture, so it still fills the
   screen in 4:3.
 - **Frame rate on Linux** is the game's own. The TV's refresh rate is the limit in any case (60 Hz on most TVs).
-- **Only the Steam versions** of Peggle Deluxe (1.01) and Peggle Nights are supported and tested. Other versions
-  (PopCap's own store, Origin, the EA app) are not tested. peggle-pad may not load there at all, or parts may be
-  skipped, with a line in the log.
+- **Only the Steam versions** of Peggle Deluxe (1.01) and Peggle Nights are supported.
 - **Antivirus.** peggle-pad loads itself into the game the way many mods do: it stands in for a Windows DLL
   (`wsock32.dll`) and starts a thread in the game process. Some antivirus programs dislike that pattern. The full
   source is here, and you can build it yourself.
@@ -264,8 +261,6 @@ No files on disk are changed. In memory it changes:
 Everything is checked before it is written. Anything that doesn't match is skipped, with a line in the log. The DLL
 recognizes each game by the exe's PE header. In an unknown version it searches for the code by a byte pattern,
 or leaves it alone.
-
-Developer notes, addresses and test results (in Norwegian) are in `CLAUDE.md`.
 
 ## Building
 
