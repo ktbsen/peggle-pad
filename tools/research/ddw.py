@@ -1,5 +1,6 @@
 """Reads DDInterface fields +0x80..+0xbc and the app mouse-in flag (app+0x4cc). "set W H" writes the display size at +0xa0 (test only)."""
 import struct, sys, ctypes
+import os; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test"))  # wtree.py
 sys.argv = [sys.argv[0], "none"] + sys.argv[1:]
 from wtree import *
 ddi = r32(app + 0x36c)

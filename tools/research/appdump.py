@@ -1,6 +1,7 @@
 """Dumps the app object (first 0xa00 bytes) to a file, or compares two dumps (byte flags and dwords that
 differ). Read-only. Usage: appdump.py save FILE [SIZEHEX] | appdump.py diff A B"""
 import struct, sys
+import os; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test"))  # wtree.py
 if sys.argv[1] == "diff":
     a = open(sys.argv[2], "rb").read(); b = open(sys.argv[3], "rb").read()
     for off in range(0, min(len(a), len(b)), 4):

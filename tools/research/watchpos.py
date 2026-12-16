@@ -1,6 +1,7 @@
 """Watches where the top-level widgets are (read-only) and prints every change with a time stamp, to see
 how screens and dialogs slide in. Usage: watchpos.py [seconds]"""
 import struct, sys, time
+import os; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test"))  # wtree.py
 sys.argv = [sys.argv[0], "none"] + sys.argv[1:]
 from wtree import *
 wm = r32(app + 0x320)

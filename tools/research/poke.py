@@ -1,5 +1,6 @@
 """Test only: write bytes into the app object of the running game. Usage: poke.py OFFSET HEXBYTES (e.g. 5c8 0100)"""
 import sys, ctypes
+import os; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test"))  # wtree.py
 off, data = int(sys.argv[1], 16), bytes.fromhex(sys.argv[2])
 sys.argv = [sys.argv[0], "none"]
 from wtree import *
