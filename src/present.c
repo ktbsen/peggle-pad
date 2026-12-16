@@ -1098,6 +1098,7 @@ static int show_frame(void *src)
     IDXGISwapChain_Present(P.sc, cfg.vsync ? 1 : 0, 0);
     QueryPerformanceCounter(&t2);
     g_frame_ms = ms;
+    g_presenter_on = 1;
 
     g_stat.frames++;
     g_stat.copy_ms += (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
@@ -1126,21 +1127,22 @@ static int show_frame(void *src)
  * the mouse and the board ignores clicks (no shot). Menus and aiming still
  * work, which hid it.
  *
- * Deluxe 1.01, 0x52cafc: the code that loads the far corner of that area
- *     mov eax,[ebx+0x36c]; mov ecx,[eax+0xa0]; mov [ebp-0x24],ecx;
- *     mov edx,[eax+0xa4]; lea eax,[ebp-0x24]      (24 bytes, esi = window)
+ * The code that loads the far corner of that area (esi = window):
+ *   Deluxe 1.01, 0x52cafc, ebp frame (24 bytes):
+ *     8b 83 6c 03 00 00   mov eax,[ebx+0x36c]      (DDInterface)
+ *     8b 88 a0 00 00 00   mov ecx,[eax+0xa0]
+ *     89 4d dc            mov [ebp-0x24],ecx
+ *     8b 90 a4 00 00 00   mov edx,[eax+0xa4]
+ *     8d 45 dc            lea eax,[ebp-0x24]
+ *     then 50 56 89 55 e0 (push eax; push esi; mov [ebp-0x20],edx; call ClientToScreen)
+ *   Nights, 0x54b131, esp frame (26 bytes), the same with
+ *     89 4c 24 28 / 8d 44 24 28 and then 50 56 89 54 24 34.
  * is replaced by a call that puts the client size there instead. The code
  * after it (ClientToScreen, the compare) is unchanged. Patched only when the
- * bytes are exactly these, from the game's main thread (inside its Blt). */
+ * bytes have exactly one of these shapes, from the game's main thread (inside
+ * its Blt). A known build names the place; otherwise the game's code is
+ * searched for the shape and patched only if it occurs exactly once. */
 
-#define MOUSE_AREA_RVA 0x12cafc
-static const BYTE mouse_area_orig[24] = {
-    0x8b, 0x83, 0x6c, 0x03, 0x00, 0x00,   /* mov eax,[ebx+0x36c] */
-    0x8b, 0x88, 0xa0, 0x00, 0x00, 0x00,   /* mov ecx,[eax+0xa0]  */
-    0x89, 0x4d, 0xdc,                     /* mov [ebp-0x24],ecx  */
-    0x8b, 0x90, 0xa4, 0x00, 0x00, 0x00,   /* mov edx,[eax+0xa4]  */
-    0x8d, 0x45, 0xdc,                     /* lea eax,[ebp-0x24]  */
-};
 static int g_mouse_area_done;
 
 static void WINAPI mouse_area_corner(HWND h, POINT *p)
@@ -1151,32 +1153,92 @@ static void WINAPI mouse_area_corner(HWND h, POINT *p)
     p->y = r.bottom;
 }
 
+/* Length of the code to replace at p (24 or 26), 0 if p does not hold it.
+   *esp_frame: 1 = esp-based locals; *disp: the POINT's displacement. */
+static int mouse_area_match(const BYTE *p, int *esp_frame, BYTE *disp)
+{
+    static const BYTE ld_x[6] = { 0x8b, 0x88, 0xa0, 0, 0, 0 }, ld_y[6] = { 0x8b, 0x90, 0xa4, 0, 0, 0 };
+    BYTE d;
+    if (p[0] != 0x8b || p[1] != 0x83 || p[4] != 0 || p[5] != 0 || memcmp(p + 6, ld_x, 6)) return 0;
+    if (p[12] == 0x89 && p[13] == 0x4d) {                                   /* ebp frame */
+        d = p[14];
+        if (memcmp(p + 15, ld_y, 6) || p[21] != 0x8d || p[22] != 0x45 || p[23] != d ||
+            p[24] != 0x50 || p[25] != 0x56 || p[26] != 0x89 || p[27] != 0x55 || p[28] != (BYTE)(d + 4)) return 0;
+        *esp_frame = 0; *disp = d;
+        return 24;
+    }
+    if (p[12] == 0x89 && p[13] == 0x4c && p[14] == 0x24) {                  /* esp frame */
+        d = p[15];
+        if (d > 0x70 || memcmp(p + 16, ld_y, 6) || p[22] != 0x8d || p[23] != 0x44 || p[24] != 0x24 || p[25] != d ||
+            p[26] != 0x50 || p[27] != 0x56 || p[28] != 0x89 || p[29] != 0x54 || p[30] != 0x24 ||
+            p[31] != (BYTE)(d + 12)) return 0;
+        *esp_frame = 1; *disp = d;
+        return 26;
+    }
+    return 0;
+}
+
+/* the place of that code in the game exe, or NULL (logged) */
+static BYTE *mouse_area_find(int *len, int *esp_frame, BYTE *disp)
+{
+    BYTE *base = (BYTE*)GetModuleHandleA(NULL), *hit = NULL;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    int hits = 0;
+    if (g_build->mouse_area && !IsBadReadPtr(base + g_build->mouse_area, 32) &&
+        (*len = mouse_area_match(base + g_build->mouse_area, esp_frame, disp)))
+        return base + g_build->mouse_area;
+    if (g_build->mouse_area) logf_("present: the mouse-in-window code is not where this build has it, searching");
+    for (int s = 0; s < nt->FileHeader.NumberOfSections; s++) {
+        BYTE *p = base + sec[s].VirtualAddress;
+        DWORD n = sec[s].Misc.VirtualSize;
+        int e, l;
+        BYTE dd;
+        if (!(sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) || n < 40 || IsBadReadPtr(p, n)) continue;
+        for (DWORD i = 0; i + 40 < n; i++)
+            if (p[i] == 0x8b && p[i + 1] == 0x83 && (l = mouse_area_match(p + i, &e, &dd))) {
+                if (!hits++) { hit = p + i; *len = l; *esp_frame = e; *disp = dd; }
+            }
+    }
+    if (hits != 1) {
+        logf_("present: the mouse-in-window code was found %d times, left alone "
+              "(A may not click in a window larger than 800x600)", hits);
+        return NULL;
+    }
+    logf_("present: the mouse-in-window code found by search at %08lx", (DWORD)(UINT_PTR)hit);
+    return hit;
+}
+
 static void patch_mouse_area(void)
 {
-    BYTE *at = (BYTE*)GetModuleHandleA(NULL) + MOUSE_AREA_RVA, code[24];
+    BYTE code[26], disp = 0, *at;
     DWORD old, fn = (DWORD)(UINT_PTR)mouse_area_corner;
-    int n = 0;
+    int n = 0, len = 0, esp_frame = 0;
     g_mouse_area_done = 1;
-    if (IsBadReadPtr(at, sizeof code) || memcmp(at, mouse_area_orig, sizeof code)) {
-        logf_("present: unknown game version, the mouse-in-window check is left alone");
-        return;
-    }
-    code[n++] = 0x8d; code[n++] = 0x45; code[n++] = 0xdc;          /* lea eax,[ebp-0x24] */
-    code[n++] = 0x50;                                              /* push eax (POINT*)  */
-    code[n++] = 0x56;                                              /* push esi (HWND)    */
-    code[n++] = 0xb8; memcpy(code + n, &fn, 4); n += 4;            /* mov eax,helper     */
-    code[n++] = 0xff; code[n++] = 0xd0;                            /* call eax           */
-    code[n++] = 0x8b; code[n++] = 0x55; code[n++] = 0xe0;          /* mov edx,[ebp-0x20] */
-    code[n++] = 0x8d; code[n++] = 0x45; code[n++] = 0xdc;          /* lea eax,[ebp-0x24] */
-    while (n < (int)sizeof code) code[n++] = 0x90;
-    if (!VirtualProtect(at, sizeof code, PAGE_EXECUTE_READWRITE, &old)) {
+    if (!(at = mouse_area_find(&len, &esp_frame, &disp))) return;
+    /* lea eax,[frame+disp] (the POINT); push eax; push esi (window); mov eax,helper; call eax;
+       mov edx,[frame+disp+4] (the y the code after it stores again); lea eax,[frame+disp] */
+#define LEA_EAX() do { code[n++] = 0x8d; code[n++] = esp_frame ? 0x44 : 0x45; \
+                       if (esp_frame) code[n++] = 0x24; code[n++] = disp; } while (0)
+    LEA_EAX();
+    code[n++] = 0x50;
+    code[n++] = 0x56;
+    code[n++] = 0xb8; memcpy(code + n, &fn, 4); n += 4;
+    code[n++] = 0xff; code[n++] = 0xd0;
+    if (esp_frame) { code[n++] = 0x8b; code[n++] = 0x54; code[n++] = 0x24; code[n++] = (BYTE)(disp + 4); }
+    else           { code[n++] = 0x8b; code[n++] = 0x55; code[n++] = (BYTE)(disp + 4); }
+    LEA_EAX();
+#undef LEA_EAX
+    while (n < len) code[n++] = 0x90;
+    if (!VirtualProtect(at, len, PAGE_EXECUTE_READWRITE, &old)) {
         logf_("present: cannot patch the mouse-in-window check (error %lu)", GetLastError());
         return;
     }
-    memcpy(at, code, sizeof code);
-    VirtualProtect(at, sizeof code, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, sizeof code);
-    logf_("present: the game's mouse-in-window check now uses the whole window");
+    memcpy(at, code, len);
+    VirtualProtect(at, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, len);
+    logf_("present: the game's mouse-in-window check at %08lx now uses the whole window (%s frame)",
+          (DWORD)(UINT_PTR)at, esp_frame ? "esp" : "ebp");
 }
 
 static HRESULT WINAPI hook_blt(void *self, RECT *dst, void *src, RECT *srcrect, DWORD flags, void *fx)
@@ -1185,6 +1247,7 @@ static HRESULT WINAPI hook_blt(void *self, RECT *dst, void *src, RECT *srcrect, 
     if (src && (DWORD)(UINT_PTR)self == g_primary && !g_present_failed) {
         if (show_frame(src)) return DD_OK;
         g_present_failed = 1;
+        g_presenter_on = 0;
         logf_("present: off, the game shows its own picture from here on");
     }
     return g_orig_blt(self, dst, src, srcrect, flags, fx);
@@ -1217,7 +1280,7 @@ static void present_tick(HWND h)
         logf_("present: took over Blt of the game's surfaces (primary %08lx)", surf[0]);
     }
     if (P.dev && cfg.vsync && g_pacing_done >= 0) {
-        /* Frame pacing. SexyAppBase (Deluxe 1.01):
+        /* Frame pacing. SexyAppBase (Deluxe 1.01; Nights has the same offsets, g_build):
              app+0x344 mIsPhysWindowed, app+0x5b8 mVSyncUpdates,
              app+0x5c8 mWaitForVSync  (registry "WaitForVSync", saved on exit),
              app+0x5c9 mSoftVSyncWait (always 1).
@@ -1234,9 +1297,13 @@ static void present_tick(HWND h)
            changes them back. Only when they hold 0/1 as expected. */
         BYTE b[3] = { 0, 0, 0 }, want[2] = { 1, 0 };
         SIZE_T put;
-        if (rd(g_app + 0x5c8, b, 2) && rd(g_app + 0x344, b + 2, 1) && b[2] == 1 && b[0] <= 1 && b[1] <= 1) {
+        DWORD wv = g_build->wait_vsync, win = g_build->windowed;   /* Deluxe 1.01 and Nights: 0x5c8, 0x344 */
+        if (!wv) {
+            logf_("present: unknown build, the game's own frame wait is left alone (frames/s may be 90-100)");
+            g_pacing_done = -1;
+        } else if (rd(g_app + wv, b, 2) && rd(g_app + win, b + 2, 1) && b[2] == 1 && b[0] <= 1 && b[1] <= 1) {
             if ((b[0] != 1 || b[1] != 0) &&
-                WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_app + 0x5c8), want, 2, &put)) {
+                WriteProcessMemory(g_proc, (LPVOID)(UINT_PTR)(g_app + wv), want, 2, &put)) {
                 logf_("present: the game's own frame wait is off, the screen refresh sets the pace "
                       "(WaitForVSync was %d, SoftVSyncWait %d)", b[0], b[1]);
                 if (++g_pacing_done > 20) {

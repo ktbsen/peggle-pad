@@ -316,7 +316,8 @@ static HWND game_window(DWORD now_ms)
  * app object in GWL_USERDATA, the app points to a WidgetManager, and every
  * widget has a std::list of children. We only read; nothing is written.
  *
- * WidgetContainer (MSVC 2005 build used by Peggle Deluxe 1.01):
+ * WidgetContainer (MSVC 2005 build used by Peggle Deluxe 1.01; Peggle Nights
+ * has the same layout, as well as the same label/value offsets below):
  *   +0x08 list head node, +0x0c child count, +0x14 parent,
  *   +0x30 x, +0x34 y, +0x38 width, +0x3c height
  * Widget:          +0x54 visible, +0x55 mouse visible, +0x56 disabled
@@ -350,6 +351,44 @@ static int rd(DWORD addr, void *buf, SIZE_T n)
     SIZE_T got = 0;
     if (!g_proc || addr < 0x10000) return 0;
     return ReadProcessMemory(g_proc, (LPCVOID)(UINT_PTR)addr, buf, n, &got) && got == n;
+}
+
+/* ---------- which game build this is ----------
+ *
+ * Peggle Deluxe and Peggle Nights run on the same SexyApp framework, so most
+ * of what we read is found generically (widget manager, DDInterface and the
+ * widget classes by their RTTI names). What we write into the game is tied to
+ * a build: each entry says where. The build is told by the PE header of the
+ * unpacked game exe (popcapgame1.exe): link time stamp and image size.
+ * An unknown build gets only what can be found by signature or by value, and
+ * every write is still checked against the bytes or values we expect.
+ */
+typedef struct {
+    const char *name;
+    DWORD stamp, image;        /* PE TimeDateStamp and SizeOfImage of the game exe */
+    DWORD mouse_area;          /* RVA of the "is the pointer in the window" code (present.c), 0 = search */
+    WORD  windowed;            /* app: mIsPhysWindowed (byte) */
+    WORD  wait_vsync;          /* app: mWaitForVSync (byte), mSoftVSyncWait right after it; 0 = leave alone */
+    WORD  mult;                /* app: mUpdateMultiplier (double); 0 = look for it by value */
+} BUILD;
+
+static const BUILD g_builds[] = {
+    /* the mouse-area code: Deluxe 0x52cafc (ebp frame), Nights 0x54b131 (esp frame) */
+    { "Peggle Deluxe 1.01 (Steam)", 0x469b8aa5, 0x2f1000, 0x12cafc, 0x344, 0x5c8, 0x490 },
+    { "Peggle Nights (Steam)",      0x48dc3b3e, 0x36e000, 0x14b131, 0x344, 0x5c8, 0x490 },
+};
+static const BUILD g_unknown_build = { "unknown build", 0, 0, 0, 0x344, 0, 0 };
+static const BUILD *g_build = &g_unknown_build;
+
+static void identify_build(void)
+{
+    BYTE *base = (BYTE*)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    DWORD stamp = nt->FileHeader.TimeDateStamp, image = nt->OptionalHeader.SizeOfImage;
+    for (int i = 0; i < (int)(sizeof g_builds / sizeof *g_builds); i++)
+        if (g_builds[i].stamp == stamp && g_builds[i].image == image) g_build = &g_builds[i];
+    logf_("game: %s (exe time stamp %08lx, image size %08lx)%s", g_build->name, stamp, image,
+          g_build == &g_unknown_build ? ": only what can be found by signature or by value is patched" : "");
 }
 
 #define CLS_BOARD  1
@@ -470,9 +509,11 @@ static void find_wm(HWND h)
             logf_("ui: app=%08lx, widget manager at app+0x%x = %08lx", app, i * 4, p);
             /* The update multiplier is a double that is exactly 1.0, a little
                after the frame time (the integer 10) in the app object. Peggle
-               Deluxe 1.01: frame time at app+0x454, multiplier at app+0x490.
-               Only trust a unique hit. */
-            for (int j = 24; j + 1 < (int)(sizeof buf / 4); j++) {
+               Deluxe 1.01 and Nights: frame time at app+0x454, multiplier at
+               app+0x490. A known build names it; otherwise look for it. Either
+               way it has to hold 1.0 over a few scans before it is used. */
+            if (g_build->mult) g_mult_cand[g_mult_ncand++] = app + g_build->mult;
+            for (int j = 24; !g_build->mult && j + 1 < (int)(sizeof buf / 4); j++) {
                 int near_frame_time = 0;
                 if (buf[j] != 0 || buf[j + 1] != 0x3ff00000) continue;
                 for (int b = 1; b <= 24; b++) if (buf[j - b] == 10) near_frame_time = 1;
@@ -597,6 +638,18 @@ static void scan_ui(HWND h)
                     if (!rd(node, nd, sizeof nd)) break;
                     if (i == 0) loading = (widget_class(nd[2]) & CLS_LOADING) != 0;
                     if (nd[2] == anchor) above = 1;
+                    else if (above && g_ntargets > 0) {
+                        /* A whole-screen widget higher up covers what was
+                           collected so far; the game's mouse cannot reach it
+                           either. Nights: its stats screen (AdventureScreen)
+                           lies over a ProgressScreen that keeps the focus and
+                           has a Continue button nobody can see. */
+                        BYTE fl[2];
+                        int r[4];
+                        if (rd(nd[2] + 0x54, fl, 2) && fl[0] && fl[1] && rd(nd[2] + 0x30, r, sizeof r) &&
+                            r[0] <= 0 && r[1] <= 0 && r[0] + r[2] >= cfg.game_w && r[1] + r[3] >= cfg.game_h)
+                            g_ntargets = 0;
+                    }
                     collect(nd[2], 0, 0, 0, above, anchor);
                     node = nd[0];
                 }
@@ -619,7 +672,19 @@ static void scan_ui(HWND h)
                rests at 1.0, and the multiplier after it at app+0x490 (measured:
                writing 10 there cuts loading from 13.0 s to 1.8 s). Take the last. */
             if (n >= 1 && n <= 2) g_mult_addr = g_mult_cand[n - 1];
-            logf_("ui: update multiplier %s (%d candidates, using %08lx)", g_mult_addr ? "found" : "not found", n, g_mult_addr);
+            logf_("ui: update multiplier %s (%d candidates, using %08lx = app+0x%lx)%s", g_mult_addr ? "found" : "not found",
+                  n, g_mult_addr, g_mult_addr ? g_mult_addr - g_app : 0, g_mult_addr ? "" : ": no fast loading");
+        }
+    }
+    {
+        /* how long the loading screen took, until its button showed (for measuring) */
+        static DWORD load_t0;
+        static int load_told;
+        if (loading && g_ntargets == 0 && !load_t0 && !load_told) load_t0 = GetTickCount();
+        if (load_t0 && (!loading || g_ntargets > 0)) {
+            logf_("ui: loading screen done after %.1f s (LoadSpeed %.0f)", (GetTickCount() - load_t0) / 1000.0,
+                  g_mult_addr ? cfg.load_speed : 1.0);
+            load_t0 = 0; load_told = 1;
         }
     }
     /* The loading screen loads a little per game tick, so it takes 13 seconds
@@ -665,6 +730,11 @@ static int pick_dir(double ox, double oy, double ow, double oh, int dx, int dy, 
         if (dx) { gap = fmax(0, fmax(t->y - (oy + oh), oy - (t->y + t->h))); off = fabs(cy - pcy); }
         else    { gap = fmax(0, fmax(t->x - (ox + ow), ox - (t->x + t->w))); off = fabs(cx - pcx); }
         score = along + gap * 3 + off * 0.3;
+        /* A button whose centre lies across from where we are beats any that
+           does not. Without this, right from Continue in Nights' "Continue
+           Game?" dialog went to the wide Cancel button below it, not to New
+           Game beside it. */
+        if (dx ? (cy < oy || cy > oy + oh) : (cx < ox || cx > ox + ow)) score += 1e6;
         if (score < best_score) { best_score = score; best = i; }
     }
     return best;
@@ -959,6 +1029,7 @@ static struct {
     short tr[MAX_TARGETS][4];  /* the screen's buttons (x y w h), to keep the hints off them */
 } g_hud;
 static volatile DWORD g_frame_ms;   /* when the presenter last showed a picture */
+static volatile LONG g_presenter_on; /* 1 = the presenter shows the pictures (cleared if it gives up) */
 
 static void fill_circle(HDC dc, int cx, int cy, int r, COLORREF c)
 {
@@ -1086,7 +1157,10 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         int show;
         EnterCriticalSection(&g_ov_lock);
         /* only a fallback: the presenter draws the controller UI into its own picture */
-        show = g_ov.game && IsWindow(g_ov.game) && GetTickCount() - g_frame_ms > 1000 &&
+        /* not while the presenter is merely waiting for the game: the game shows no
+           new picture for a second or two while it loads a screen (Nights' level
+           select), and the old window would flash up with stale hints */
+        show = g_ov.game && IsWindow(g_ov.game) && !g_presenter_on && GetTickCount() - g_frame_ms > 1000 &&
                (cfg.overlay >= 2 || GetForegroundWindow() == g_ov.game);
         if (show && memcmp(&g_ov, &g_ov_drawn, sizeof g_ov)) {
             g_ov_drawn = g_ov;
@@ -1268,6 +1342,7 @@ static DWORD WINAPI pad_thread(LPVOID unused)
 
     if (!load_xinput()) return 0;
     load_config();
+    if (g_in_game) identify_build();
     if (g_in_game) {
         /* 1 ms timer resolution: the game paces its frames with Sleep(), which
            otherwise oversleeps and gives about 90 instead of 100 frames a second */
