@@ -41,102 +41,97 @@ Controls, safe defaults and fast loading work the same as on Windows. Read [Know
 
 ## Install
 
-Download the latest release from the [Releases page](../../releases) and unpack it. Close the game first.
+peggle-pad is one file: **`wsock32.dll`**. Download it from the [Releases page](../../releases). Installing it
+means putting that file in the game's folder. Close the game first.
+
+The release also has small install scripts that do the same steps for you. You don't need them. They are
+described below, so you know what they do before you run them.
 
 ### Windows
 
-Double-click **`install.cmd`**.
+1. In Steam, right-click the game → **Manage → Browse local files**. A folder with `Peggle.exe` (or
+   `PeggleNights.exe`) opens.
+2. Copy `wsock32.dll` into that folder.
+3. Start the game from Steam.
 
-It finds your Steam libraries and puts `wsock32.dll` next to `Peggle.exe` and `PeggleNights.exe`, in the games you
-have. If there is already another `wsock32.dll` there (another mod), it asks first and keeps the old one as
-`wsock32.dll.peggle-pad-backup`.
+Do the same for the other game if you have both. That's all.
 
-From a command line: `powershell -ExecutionPolicy Bypass -File install.ps1 [-Uninstall] [-Force] [-NoPause]`.
+If there is already a `wsock32.dll` in the folder, another mod uses the same trick. Rename the old file
+(for example to `wsock32.dll.old`) before you copy ours in.
+
+**Or use the script:** double-click `install.cmd` (it starts `install.ps1`). In plain words, it:
+
+1. reads where Steam keeps your games (from Steam's own settings),
+2. copies `wsock32.dll` next to `Peggle.exe` and `PeggleNights.exe`, in the games you have,
+3. asks before it touches another mod's `wsock32.dll`, and renames that one to `wsock32.dll.peggle-pad-backup`,
+4. writes down the game's own screen settings (`ScreenMode`, `WaitForVSync`) under
+   `HKEY_CURRENT_USER\Software\peggle-pad`, so uninstalling can put them back.
+
+That's all. It doesn't download anything.
 
 ### Steam Deck, Steam Machine, SteamOS, Bazzite and other Linux
 
-First, in Steam, **start each game once** and quit it. That creates the game's Proton folder. Then install in one
-of three ways.
+Here two things are needed: the file in the game folder, and a note to Proton to use it. Without the note,
+Proton uses its own built-in `wsock32` and ignores the file. Pick one of these three ways.
 
-#### Option A: in Desktop Mode
+#### 1. One line in Steam (easiest: no Desktop Mode, no terminal)
 
-1. On a Steam Deck or a SteamOS/Bazzite box, switch to **Desktop Mode** (Steam menu → Power → Switch to Desktop).
-2. Download and unpack the release, open a terminal (Konsole) in that folder and run:
-
-   ```
-   ./install.sh
-   ```
-
-3. Switch back to Game Mode and start the game from Steam.
-
-#### Option B: over SSH from another computer
-
-Handy for a box under the TV, or a Steam Deck you don't want to take out of Game Mode. The Deck or box can stay
-in Game Mode the whole time. Only the game itself must be closed.
-
-1. **Turn on SSH once** on the Deck or box. On a Steam Deck this needs Desktop Mode one time. Open Konsole, set a
-   password and start the SSH server:
-
-   ```
-   passwd
-   sudo systemctl enable --now sshd
-   ```
-
-   On Bazzite you can also run `ujust ssh enable`.
-2. On your own computer, unpack the release and copy the folder over. Use `deck@steamdeck.local` for a Steam Deck,
-   otherwise your user name and the box's host name or IP address:
-
-   ```
-   scp -r peggle-pad-1.1.0 deck@steamdeck.local:
-   ```
-
-3. Log in and run the installer:
-
-   ```
-   ssh deck@steamdeck.local
-   cd peggle-pad-1.1.0
-   ./install.sh
-   ```
-
-4. Start the game from Steam.
-
-To remove, run `./install.sh --uninstall` the same way.
-
-#### Option C: paste one line into Steam's launch options
-
-No Desktop Mode, no terminal, no other computer. Works in Game Mode on a Steam Deck, Steam Machine or
-SteamOS/Bazzite box. In Steam, open the game's **Properties → General → Launch options** and paste:
+In Steam, open the game's **Properties → General → Launch options** and paste:
 
 ```
 curl -fsL -o wsock32.tmp https://github.com/ktbsen/peggle-pad/releases/latest/download/wsock32.dll && mv wsock32.tmp wsock32.dll; WINEDLLOVERRIDES="wsock32=n,b" %command%
 ```
 
-Do it for each game, then press Play. Tip for the Steam Deck: send the line to yourself in a Steam chat and copy it
-from there, instead of typing it on the on-screen keyboard.
+Do it for each game, then press Play. Works in Game Mode. Tip for the Steam Deck: send the line to yourself in a
+Steam chat and copy it from there.
 
-What it does: each time the game starts, it downloads the latest `wsock32.dll` from this project's GitHub releases
-into the game folder, then starts the game with Proton told to use it. So:
+What the line does: each time the game starts, it downloads the latest `wsock32.dll` from this project's GitHub
+releases into the game folder (`curl ... && mv ...`), then starts the game with the note to Proton
+(`WINEDLLOVERRIDES=...`). So:
 
-- It needs internet when the game starts. Without it the game still starts, with the copy it got last time.
-- It always gets the newest release, so updates come by themselves.
+- It needs internet when the game starts. Without it, the game still starts with the copy from last time.
+- Updates come by themselves.
 - The download is public. No GitHub account or login is needed.
-- To remove: clear the launch options. The file stays in the game folder but is no longer used.
 
-If the controller moves a mouse pointer instead of playing, pick the **Gamepad** template in the game's controller
-settings in Steam.
+#### 2. By hand
 
-The script puts `wsock32.dll` in the game folder and tells Proton to use it. It does that by adding
-`"wsock32"="native,builtin"` to the game's own Wine prefix (`steamapps/compatdata/<app id>/pfx/user.reg`). This
-only affects that one game. Without it, Proton uses its built-in `wsock32` and ignores the file.
+1. On a Steam Deck or SteamOS/Bazzite box, switch to **Desktop Mode** (Steam menu → Power → Switch to Desktop).
+2. In Steam, right-click the game → **Manage → Browse local files**, and copy `wsock32.dll` into that folder.
+3. In the game's **Properties → General → Launch options**, write:
+
+   ```
+   WINEDLLOVERRIDES="wsock32=n,b" %command%
+   ```
+
+4. Switch back to Game Mode and start the game.
+
+#### 3. With the script (in Desktop Mode, or over SSH)
+
+`install.sh` does way 2 for both games at once. Instead of the launch option, it writes the same note into the
+game's own Proton settings (`steamapps/compatdata/<app id>/pfx/user.reg`, the line `"wsock32"="native,builtin"`),
+and keeps a copy of that file first. That way the launch options stay empty. Start each game once before you run
+it, so its Proton settings exist.
+
+In Desktop Mode: unpack the release, open Konsole in that folder and run `./install.sh`.
+
+Over SSH from another computer. Handy for a box under the TV: it can stay in Game Mode the whole time.
+
+1. **Turn on SSH once.** On a Steam Deck that needs Desktop Mode one time: open Konsole and run `passwd` (choose
+   a password), then `sudo systemctl enable --now sshd`. On Bazzite: `ujust ssh enable`.
+2. On your own computer, unpack the release and copy the folder over. Use `deck@steamdeck.local` for a Steam
+   Deck, otherwise your user name and the box's host name or IP address:
+
+   ```
+   scp -r peggle-pad-1.1.0 deck@steamdeck.local:
+   ssh deck@steamdeck.local
+   cd peggle-pad-1.1.0
+   ./install.sh
+   ```
 
 Works with native Steam and the Flatpak version, and with games in any Steam library folder (SD card included).
 
-**Instead of the script,** you can copy `wsock32.dll` into the game folder yourself. Then set the game's launch
-options in Steam (Properties → General → Launch options) to:
-
-```
-WINEDLLOVERRIDES="wsock32=n,b" %command%
-```
+If the controller moves a mouse pointer instead of playing, pick the **Gamepad** template in the game's controller
+settings in Steam.
 
 ### Check that it works
 
@@ -145,12 +140,13 @@ Start the game with the controller connected. A `peggle-pad.log` appears in the 
 
 ### Remove
 
-- Windows: `install.cmd -Uninstall`
-- Linux: `./install.sh --uninstall`
+- **By hand:** delete `wsock32.dll` from the game folder (and `peggle-pad.ini` and `peggle-pad.log` if you like).
+  On Linux, also clear the launch options.
+- **With the scripts:** `install.cmd -Uninstall` on Windows, `./install.sh --uninstall` on Linux. They also put
+  back a `wsock32.dll` that was renamed, and take the note to Proton out again.
 
-This removes `wsock32.dll`, `peggle-pad.ini` and `peggle-pad.log`, puts back a `wsock32.dll` that was moved aside,
-and undoes the Proton override (Linux). On Windows it also sets the game's `ScreenMode` and `WaitForVSync` registry
-values back to what they were before peggle-pad.
+On Windows, peggle-pad sets the game to windowed mode, because it draws the full screen itself. After removing it,
+turn **Fullscreen** back on in the game's Options if you want it. The uninstall script does that for you.
 
 ## Controls
 

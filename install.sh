@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
-# peggle-pad: installs or removes controller support in Peggle Deluxe and Peggle Nights
-# (Steam, Proton) on Linux: SteamOS, Steam Deck, Steam Machine, Bazzite or any Linux desktop.
+# peggle-pad installer for Linux: SteamOS, Steam Deck, Steam Machine, Bazzite or any Linux desktop.
+#
+# What it does, in plain words:
+#   1. Finds your Steam libraries (native Steam and Flatpak, every library folder, SD card included).
+#   2. For Peggle Deluxe and Peggle Nights, if installed: copies wsock32.dll into the game folder.
+#      It skips a game that is running. Another mod's wsock32.dll is renamed to
+#      wsock32.dll.peggle-pad-backup.
+#   3. Tells Proton to use that file instead of its own built-in wsock32: adds one line,
+#      "wsock32"="native,builtin", to the game's own Wine settings file
+#      (steamapps/compatdata/<app id>/pfx/user.reg). It keeps a copy of that file first, as
+#      user.reg.peggle-pad-backup. This is the same as the launch option WINEDLLOVERRIDES="wsock32=n,b".
+# It never changes the game's own files, never downloads anything and needs no sudo.
 #
 #   ./install.sh               install
-#   ./install.sh --uninstall   remove again
+#   ./install.sh --uninstall   remove again: deletes wsock32.dll, peggle-pad.ini and peggle-pad.log,
+#                              puts back a renamed wsock32.dll and takes the line out of user.reg
 #
-# Never changes the game's own files. It puts wsock32.dll in the game folder and tells Proton
-# to use it: "wsock32"="native,builtin" in the game's own Wine prefix (compatdata/<app id>/pfx/user.reg).
-# Run it with the game closed. Start each game once from Steam before installing, so the prefix exists.
+# Run it with the game closed. Start each game once from Steam before installing, so its user.reg exists.
 set -u
 
 UNINSTALL=0

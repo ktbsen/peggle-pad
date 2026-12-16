@@ -1,12 +1,24 @@
-﻿# peggle-pad: installs or removes controller support in Peggle Deluxe and Peggle Nights (Steam).
+﻿# peggle-pad installer for Windows. install.cmd starts this script.
+#
+# What it does, in plain words:
+#   1. Finds your Steam libraries: Steam's folder from the registry, and the extra library folders
+#      listed in steamapps\libraryfolders.vdf.
+#   2. For Peggle Deluxe and Peggle Nights, if installed: copies wsock32.dll next to Peggle.exe or
+#      PeggleNights.exe. It skips a game that is running.
+#   3. If another mod's wsock32.dll is already there, it asks first, then renames that one to
+#      wsock32.dll.peggle-pad-backup.
+#   4. Writes down the game's own ScreenMode and WaitForVSync values (HKCU\Software\peggle-pad),
+#      so -Uninstall can put them back.
+# It never changes the game's own files and never downloads anything.
+#
+# -Uninstall does it backwards: removes wsock32.dll, peggle-pad.ini and peggle-pad.log, puts back a renamed
+# wsock32.dll, and sets ScreenMode and WaitForVSync back to what they were.
 #
 #   install.cmd                  install (double-click)
 #   install.cmd -Uninstall       remove again
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-Uninstall] [-Force] [-NoPause]
 #
-# -Force: replace another wsock32.dll without asking (it is kept as wsock32.dll.peggle-pad-backup).
-# Never changes the game's own files. Touches only wsock32.dll, peggle-pad.ini and peggle-pad.log in the game folder,
-# and (on uninstall) ScreenMode and WaitForVSync in the game's registry key.
+# -Force: replace another mod's wsock32.dll without asking. -NoPause: don't wait for Enter at the end.
 param([switch]$Uninstall, [switch]$Force, [switch]$NoPause)
 
 $ErrorActionPreference = 'Stop'
