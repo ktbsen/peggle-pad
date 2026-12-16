@@ -1907,8 +1907,24 @@ static void force_windowed(const char *shell_exe)
     if (lstrcmpiA(name, "Peggle") && lstrcmpiA(name, "PeggleNights")) return;   /* not a game we know */
     record_original(name, "ScreenMode");
     record_original(name, "WaitForVSync");
+    if (running_under_wine() && !GetPrivateProfileIntA("debug", "WinePresenter", 0, ini)) {
+        /* Proton: our own picture is off (see load_config). Under gamescope
+           (Steam Deck / SteamOS / Bazzite Game Mode) the game's windowed mode
+           is better than its own full screen: gamescope scales the window
+           to the screen, and the game paces itself. Measured on a Steam box
+           (60 Hz TV): own full screen 44 frames/s, windowed 60. On a normal
+           Linux desktop windowed would mean a small 800x600 window, so the
+           game's own setting is left alone there. */
+        char gs[8];
+        if (!GetEnvironmentVariableA("GAMESCOPE_WAYLAND_DISPLAY", gs, sizeof gs)) return;
+        wsprintfA(key, "Software\\Steam\\%s", name);
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+            RegSetValueExA(k, "ScreenMode", 0, REG_DWORD, (const BYTE*)&zero, sizeof zero);
+            RegCloseKey(k);
+        }
+        return;
+    }
     if (!GetPrivateProfileIntA("pad", "Presenter", 1, ini)) return;
-    if (running_under_wine() && !GetPrivateProfileIntA("debug", "WinePresenter", 0, ini)) return;   /* see load_config */
     {
         /* Without Direct3D 11 the presenter cannot run: leave the game's own
            screen mode alone then (SearchPath: no loading inside DllMain) */
