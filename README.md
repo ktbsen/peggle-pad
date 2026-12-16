@@ -7,6 +7,10 @@ or Windows. No mouse needed.
 peggle-pad is one small file (`wsock32.dll`) that goes in the game folder. The game's own files are not changed.
 Remove the file and the game is exactly as before.
 
+| Aiming with the stick (Steam box on a TV) | The pause menu on the controller |
+|---|---|
+| ![Peggle Deluxe level, aimed with the left stick](docs/steamos-aim.png) | ![Peggle Deluxe pause menu](docs/steamos-pause-menu.png) |
+
 **You need:**
 
 - Peggle Deluxe and/or Peggle Nights **bought on Steam** (app 3480 and 3540). Only the Steam versions are supported.
