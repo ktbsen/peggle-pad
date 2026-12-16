@@ -101,20 +101,23 @@ peggle-pad husker de opprinnelige verdiene i `HKCU\Software\peggle-pad`. Den nø
 | `SteamOverlay` | 0 | 1 = la Steam-overlegget tegne i spillet (se Feilsøking) |
 | `AimDegPerSec`, `SlowFactor`, `StepDeg`, `Deadzone`, `MenuCursorSpeed` | | Siktefart, finsikt, steg, dødsone og pekerfart |
 
-## Steam-boksen (SteamOS / Proton)
+## Steam-boksen (SteamOS / Bazzite / Proton)
 
-> **Ikke testet.** Dette er slik det *bør* virke. Det er ikke prøvd på en Steam-boks ennå.
+> **Testet med Peggle Nights på Bazzite (16.12.2026).** DLL-en lastes, kontrolleren virker, og lasteskjermen tar
+> 1,2 sekunder. Peggle Deluxe er ikke prøvd ennå, men gjøres på samme måte med app-ID 3480.
 
-1. Kopier `dist/wsock32.dll` til spillmappen. På Linux ligger den typisk under
-   `~/.local/share/Steam/steamapps/common/Peggle Deluxe/` og `.../Peggle Nights/`.
-2. Høyreklikk spillet i Steam → Egenskaper → Startvalg, og skriv:
-   `WINEDLLOVERRIDES="wsock32=n,b" %command%`
-   (Uten dette bruker Proton sin egen `wsock32` og overser fila.)
-3. Start spillet én gang og avslutt. Sett så `Presenter=0` i `peggle-pad.ini`. Gamescope på Steam-boksen skalerer
-   selv. Den egne visningen bruker Direct3D 11 via DXVK og er ikke prøvd der.
+1. Installer spillet i Steam og start det én gang, slik at Proton lager spillets prefiks. Avslutt spillet.
+2. Kopier `dist/wsock32.dll` til spillmappen:
+   `~/.local/share/Steam/steamapps/common/Peggle Nights/` eller `.../Peggle Deluxe/`.
+3. Be Proton bruke vår `wsock32`. Uten dette bruker Proton sin egen og overser fila. Velg én av disse:
+   - **I spillets Wine-register** (virker uten startvalg, overlever omstart av Steam). Mens spillet *ikke* kjører,
+     legg til `"wsock32"="native,builtin"` under `[Software\\Wine\\DllOverrides]` i
+     `~/.local/share/Steam/steamapps/compatdata/<app-ID>/pfx/user.reg` (Nights = 3540, Deluxe = 3480).
+   - **Eller i Steam:** Egenskaper → Startvalg: `WINEDLLOVERRIDES="wsock32=n,b" %command%`
+4. Start spillet. Det virker hvis `peggle-pad.log` dukker opp i spillmappen og viser `pad: controller connected`.
 
-Kontroll i menyer og brett bør virke uansett, for det er bare lesing av spillets minne og vanlige musemeldinger.
-Det gamle hintvinduet (uten egen visning) vises trolig ikke under gamescope.
+Den egne visningen (`Presenter=1`) startet uten feil under gamescope. Ser bildet rart ut, sett `Presenter=0` i
+`peggle-pad.ini`: gamescope skalerer selv.
 
 ## Feilsøking
 
