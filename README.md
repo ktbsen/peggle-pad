@@ -1,134 +1,180 @@
 # peggle-pad
 
-Kontrollerstøtte for Peggle Deluxe og Peggle Nights på PC, slik den var på Xbox 360.
-Det er en `wsock32.dll` som legges ved siden av `Peggle.exe` (Deluxe) eller `PeggleNights.exe` (Nights).
-Spillfilene endres ikke. Samme DLL virker i begge spillene.
+Spill Peggle Deluxe og Peggle Nights fra Steam med en Xbox-kontroller, slik som på Xbox 360. Du trenger ikke mus.
 
-## Status
+peggle-pad er én liten fil (`wsock32.dll`) som legges i spillmappen. Spillets egne filer endres ikke.
+Fjerner du fila, er spillet som før.
 
-- **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe og Peggle Nights, Steam). Ikke testet på Steam-boksen ennå.
-- **Peggle Nights** (16.12.2026): gått gjennom med virtuell kontroller: tittel, hovedmeny, spillerbytte og nytt navn,
-  Options, hjelp, Stats og troférommet, Adventure inn i brett, sikt, skudd, X, pause, Level Complete, Quick Play,
-  Duel og Quit (se tabellen i `CLAUDE.md`). Rask lasting, egen visning og bildetakt virker som i Deluxe.
-- **Nivå 2, menynavigasjon** fra knapp til knapp: gått gjennom skjerm for skjerm med virtuell kontroller
-  (se tabellen i `CLAUDE.md`): Adventure, Quick Play, Duel, spillerdialogene, navn, Options, hjelp, Quit.
-- **Kontroller-UI i selve bildet:** en myk, glødende ramme som glir til knappen du velger, og knappehint med
-  Xbox-symboler og norske ord nederst til venstre i sidefeltet på brede skjermer. Uten sidefelt (4:3-skjerm eller
-  lite vindu) legges en liten rad inne i bildet, på den kanten der den dekker færrest knapper, og den blekner etter 4 s.
-- **Ingen FPS-teller i bildet** (det var Steams, se under).
-  I et brett blekner hintene etter 4 sekunder uten input. Uten egen visning (`Presenter=0`) brukes det gamle overlegget.
-- **Pekeren skjules** mens kontrolleren er i bruk, og kommer tilbake når musa beveges.
-- **Rask lasting:** lasteskjermen tar under ett sekund i stedet for ca. 12.
-- **Egen visning (Windows):** rammeløs fullskjerm i skjermens oppløsning, bikubisk oppskalering, og uskarpe,
-  nedtonede sider i stedet for svarte striper. Bildet følger skjermens oppfriskning (målt ca. 140 bilder/s på 144 Hz),
-  mens spillets egen klokke fortsatt går 100 tikk i sekundet. Det gjelder nå i hver økt (før avhang det av en
-  registerverdi spillet lagret fra forrige gang).
+## Dette får du
+
+- **Hele spillet med kontroller.** Du kan sikte og skyte, og X spoler fortere. Du kan bla gjennom alle menyene:
+  knappen du står på får en myk, lysende ramme, og A trykker den.
+- **Knappehint på norsk** med Xbox-symboler (A Velg, B Tilbake, LT Finsikt ...). På en bred skjerm ligger de i
+  sidefeltet. Uten plass ved siden av bildet ligger de i kanten av bildet og blekner etter noen sekunder.
+- **Skarp fullskjerm i skjermens oppløsning.** Bildet skaleres pent opp, og sidene fylles med et uskarpt, mørkere
+  bilde i stedet for svarte striper.
+- **Jevn bildeflyt** i takt med skjermen, for eksempel 140 bilder/s på en 144 Hz-skjerm. Spillet går fortsatt i riktig fart.
+- **Rask lasting:** lasteskjermen tar under ett sekund i stedet for 12.
+- **Pekeren skjules** mens kontrolleren er i bruk, og kommer tilbake når du rører musa. Musa virker som før.
+- **Ingen trygge valg ved et uhell.** Hver skjerm starter på knappen som går videre (Play Now!, Continue, Next Level).
+  Den starter aldri på Quit, Delete eller Main Menu. «Er du sikker?»-spørsmål starter på No eller Cancel.
+
+## Installere
+
+1. Last ned eller klon prosjektet.
+2. Lukk spillet.
+3. Dobbeltklikk **`install.cmd`**.
+
+Installasjonen finner Steam-bibliotekene dine og legger `wsock32.dll` ved siden av `Peggle.exe` og
+`PeggleNights.exe`. Den legger den i de spillene du har.
+
+- **Ligger det en annen `wsock32.dll` der allerede** (for eksempel en annen modd)? Da spør installasjonen før den
+  gjør noe. Svarer du ja, legges den gamle til side som `wsock32.dll.peggle-pad-backup`.
+- **Fra kommandolinja:** `powershell -ExecutionPolicy Bypass -File install.ps1`. Med `-Force` spør den ikke.
+  Med `-NoPause` venter den ikke på Enter til slutt.
+
+Start spillet fra Steam som vanlig, med kontrolleren koblet til. Første gang lages `peggle-pad.ini` (innstillinger)
+og `peggle-pad.log` i spillmappen.
+
+Installere for hånd: kopier `dist\wsock32.dll` til spillmappen.
+
+### Fjerne
+
+Kjør **`install.cmd -Uninstall`**. Det fjerner `wsock32.dll`, `peggle-pad.ini` og `peggle-pad.log`. Det legger også
+tilbake en `wsock32.dll` som ble lagt til side.
+
+Til slutt setter det spillets to registerverdier tilbake slik de var før peggle-pad, i
+`HKCU\Software\Steam\Peggle` og `...\PeggleNights`:
+
+- `ScreenMode` (vindu/fullskjerm)
+- `WaitForVSync`
+
+peggle-pad husker de opprinnelige verdiene i `HKCU\Software\peggle-pad`. Den nøkkelen slettes også.
 
 ## Kontroller
-
-DLL-en ser selv om du er i en meny eller i et brett.
 
 ### I menyer
 
 | Knapp | Gjør |
 |---|---|
-| Styrekors eller venstre stikk | Hopper fra knapp til knapp. På en glidebryter endrer venstre/høyre verdien. I en liste (spillerlisten) flytter opp/ned valgt linje. |
+| Styrekors eller venstre stikk | Flytter til neste knapp. På en glidebryter endrer venstre/høyre verdien. I en liste flytter opp/ned valgt linje. |
 | A | Velg |
-| B | Tilbake (trykker skjermens egen Back/Cancel/No/Done-knapp, Main Menu, eller den runde knappen i hjørnet) |
-| LB / RB | Blar (pilene under brettbildene, Previous/Next i hjelpen). Vises som hint bare der det finnes sider. |
-| Start | I figurvalget og andre dialoger over brettet: åpner spillets meny (der finnes Main Menu). Ellers som B. |
+| B (eller View/Back) | Tilbake: trykker skjermens Back/Cancel/No/Done/OK, Main Menu eller den runde knappen i hjørnet |
+| LB / RB | Blar: pilene i brettvalget, Previous/Next i hjelpen |
+| Start | I dialoger over et brett (figurvalg o.l.): åpner brettets meny. Ellers som B. |
 | Høyre stikk | Fri peker, for det som ikke er knapper |
 
-Hver skjerm starter på knappen som går videre (Play Now!, Continue, Next Level, Retry Level, OK ...), aldri på
-Quit, Yes, Leave, Delete eller Main Menu. Et «Er du sikker?»-spørsmål starter på No/Cancel. Når en dialog lukkes,
-går markeringen tilbake til knappen som åpnet den.
+**Navn** (ny spiller, navn i Duel):
 
-**Navn** (ny spiller, navn i Duel): opp/ned bytter siste bokstav (A–Z), høyre legger til en bokstav, venstre
-sletter. A er ferdig (et tomt navn blir «SPILLER»), B avbryter. Hintene viser dette mens navnefeltet er åpent.
+- opp/ned bytter bokstav
+- høyre legger til en bokstav
+- venstre sletter
+- A er ferdig, B avbryter
 
 ### I et brett
 
-Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbox, som bruker samme oppsett).
-
 | Knapp | Gjør |
 |---|---|
-| Venstre stikk, venstre/høyre | Dreier kanonen |
-| LT eller RT (hold inne) | Sakte, presis dreiing med venstre stikk |
-| LB / RB, styrekors venstre/høyre | Dreier i bittesmå steg (hold inne for å gli sakte) |
-| A | Skyt / klikk |
-| X (hold inne) | Raskere tid (målt: spillet regner 7–8 ganger raskere, som høyre museknapp) |
-| Start | Åpner menyen (trykker Menu-knappen) |
+| Venstre stikk | Sikter (dreier kanonen) |
+| LT eller RT (hold) | Finsikt: sakte, presis dreiing |
+| LB / RB, styrekors venstre/høyre | Bittesmå steg (hold for å gli sakte) |
+| A | Skyt |
+| X (hold) | Raskere tid |
+| Start (eller View/Back) | Pause (spillets meny). B går tilbake til spillet. |
 | Høyre stikk | Fri peker |
 
-## Installere
+## Innstillinger
 
-1. Bruk den ferdige `dist/wsock32.dll`, eller bygg selv (se under).
-2. Kopier `wsock32.dll` til spillmappen, ved siden av `Peggle.exe` (Deluxe) eller `PeggleNights.exe` (Nights).
-3. **Windows:** Start spillet som vanlig fra Steam.
-4. **Steam-boksen (Proton):** Sett startvalget i Steam til
+`peggle-pad.ini` i spillmappen lages første gang spillet starter, med forklaring på norsk.
+
+- **Ta i bruk en endring:** start spillet på nytt.
+- **Tilbake til standard:** slett fila.
+
+| Innstilling | Standard | Hva |
+|---|---|---|
+| `Presenter` | 1 | Egen visning: skarp fullskjerm, uskarpe sider, jevn bildeflyt. 0 = spillets eget lille vindu. |
+| `Borderless` | 1 | Rammeløs fullskjerm. 0 = vanlig vindu, størrelse fra `WindowWidth`/`WindowHeight`. |
+| `VSync` | 1 | Bildene følger skjermens oppfriskning |
+| `Overlay` | 1 | Ramme og knappehint. 0 = av. |
+| `HideCursor` | 1 | Skjul pekeren mens kontrolleren brukes |
+| `LoadSpeed` | 20 | Hvor mye fortere lasteskjermen går. 1 = som originalen. |
+| `SteamOverlay` | 0 | 1 = la Steam-overlegget tegne i spillet (se Feilsøking) |
+| `AimDegPerSec`, `SlowFactor`, `StepDeg`, `Deadzone`, `MenuCursorSpeed` | | Siktefart, finsikt, steg, dødsone og pekerfart |
+
+## Steam-boksen (SteamOS / Proton)
+
+> **Ikke testet.** Dette er slik det *bør* virke. Det er ikke prøvd på en Steam-boks ennå.
+
+1. Kopier `dist/wsock32.dll` til spillmappen. På Linux ligger den typisk under
+   `~/.local/share/Steam/steamapps/common/Peggle Deluxe/` og `.../Peggle Nights/`.
+2. Høyreklikk spillet i Steam → Egenskaper → Startvalg, og skriv:
    `WINEDLLOVERRIDES="wsock32=n,b" %command%`
-5. Første gang spillet starter, lages `peggle-pad.ini` i spillmappen. `peggle-pad.log` skrives på nytt ved hver start
-   og viser om kontrolleren og spillvinduet ble funnet.
+   (Uten dette bruker Proton sin egen `wsock32` og overser fila.)
+3. Start spillet én gang og avslutt. Sett så `Presenter=0` i `peggle-pad.ini`. Gamescope på Steam-boksen skalerer
+   selv. Den egne visningen bruker Direct3D 11 via DXVK og er ikke prøvd der.
 
-Fjern `wsock32.dll` for å gå tilbake til originalen. Med `Presenter=1` settes spillet i vindusmodus
-(`ScreenMode=0` i `HKCU\Software\Steam\Peggle`), og vinduet gjøres rammeløst av DLL-en. Kryss av for Fullscreen i
-spillets Options hvis du går tilbake til originalen og vil ha spillets egen fullskjerm.
+Kontroll i menyer og brett bør virke uansett, for det er bare lesing av spillets minne og vanlige musemeldinger.
+Det gamle hintvinduet (uten egen visning) vises trolig ikke under gamescope.
 
-Innstillinger i `peggle-pad.ini`: `Presenter` (egen visning av/på), `Borderless` (0 = vanlig vindu, med
-`WindowWidth`/`WindowHeight`), `VSync`, `LoadSpeed`, `Overlay` (0 = ingen ramme eller hint), `HideCursor`
-(0 = pekeren vises alltid), `SteamOverlay` (se under) og siktehastighetene.
+## Feilsøking
 
-**FPS-telleren nede til venstre** kom ikke fra spillet, men fra Steam: Steams egen FPS-teller i spillet
-(Steam → Innstillinger → I spillet → «FPS-teller i spillet»), tegnet av `gameoverlayrenderer.dll` rett inn i
-spillets 800x600-bilde. DLL-en setter derfor miljøvariabelen `SteamNoOverlayUIDrawing=1` før skallet starter
-spillet, slik at Steam-overlegget ikke tegner noe i bildet (heller ikke varsler eller Shift+Tab-overlegget).
-`SteamOverlay=1` i ini-filen lar Steam-overlegget være på (med FPS-teller, hvis den er slått på i Steam).
+Se først i `peggle-pad.log` i spillmappen. Den skrives på nytt ved hver start.
 
-## Bygge
-
-- Windows: `.\build.ps1` (bruker zig som C-kompilator via en lokal `.venv`), eller `.\build.ps1 -Install` for å
-  kopiere rett til spillmappen. Spillet må være lukket.
-- Mac/Linux: `make` (krever `mingw-w64`).
-
-Begge gir `build/wsock32.dll`. DLL-en må være 32-bit.
+- **Spillet starter ikke i det hele tatt.** Start det fra Steam, ikke ved å dobbeltklikke exe-fila. Hjelper ikke det,
+  kjør `install.cmd -Uninstall` og se om originalen starter.
+- **Kontrolleren gjør ingenting.** Se etter `pad: controller connected` i loggen. Kontrolleren må være en
+  XInput-kontroller (Xbox-kontroller eller en som oppfører seg som en). Med PlayStation-kontroller: slå på
+  Steam Input for spillet.
+- **Lite vindu i stedet for fullskjerm.** Se etter `present:` i loggen.
+  - Uten Direct3D 11 (`d3d11.dll` eller `d3dcompiler_47.dll` mangler) slår peggle-pad av den egne visningen og lar
+    spillet vise seg selv. Kontrollen virker fortsatt.
+  - Spillets egen fullskjerm kan slås på i spillets Options.
+- **Steam-overlegget (Shift+Tab, varsler, FPS-teller) vises ikke.** Det er med vilje. Steams overlegg tegner rett inn
+  i spillets lille 800x600-bilde, ikke i den skarpe fullskjermen. Det ble uskarpt, kunne dekke knapper og ville bli
+  speilet ut i de uskarpe sidene. `SteamOverlay=1` slår det på igjen.
+- **Spillet ble minimert og går litt tregere etterpå** (ca. 98 i stedet for 140 bilder/s). Det er kjent og ufarlig,
+  og spillet går i riktig fart. Start spillet på nytt for full bildeflyt.
+- **Noe annet ser rart ut.** Sett `Presenter=0` i ini-fila. Da får du spillets eget vindu, med kontroll som før.
 
 ## Slik virker det
 
-`Peggle.exe` (og `PeggleNights.exe`) er bare et DRM-skall fra PopCap. Det pakker ut det egentlige spillet til
-`C:\ProgramData\PopCap Games\Peggle\popcapgame1.exe` (Nights: `...\PeggleNights\popcapgame1.exe`) og kjører det derfra. En DLL i spillmappen lastes derfor
-bare av skallet, ikke av spillet. Skallet importerer `wsock32.dll` (etter ordinalnummer), og den tar Windows fra
-spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll`, og laster så seg selv inn i
-spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette (`src/pad.c`, `src/present.c`):
+`Peggle.exe` og `PeggleNights.exe` er bare et kopibeskyttelsesskall fra PopCap.
 
-- leser kontrolleren via XInput (alle fire spor, den som sist ble brukt gjelder),
-- leser spillets egen liste over knapper fra minnet, og flytter pekeren til midten av knappen som er valgt,
-- i et brett: regner ut et punkt på en sirkel rundt kanonen og sender musemeldinger dit. Peggle sikter mot pekeren,
-- kjører spillklokka 20 ganger raskere mens lasteskjermen står (lastingen er bundet til klokka, ikke til arbeid),
-- tar over spillets siste «vis bildet»-kall (Blt til primærflaten), kopierer det ferdige 800x600-bildet og tegner
-  det selv med Direct3D 11 i spillvinduet,
-- tegner ramme og knappehint inn i sitt eget bilde (en pikselshader for rammen, en tekstur for hintene som bare
-  lages på nytt når innholdet endres; under 0,1 ms per bilde). Uten egen visning brukes et gjennomsiktig vindu.
-- skjuler pekeren (`ShowCursor` på spillets tråd) mens kontrolleren er i bruk. Den kan ikke flyttes bort, for
-  spillet godtar bare klikk når den ekte pekeren er over vinduet. Rå museinput viser når den ekte musa brukes.
+1. Skallet pakker ut det egentlige spillet til `C:\ProgramData\PopCap Games\...\popcapgame1.exe` og starter det derfra.
+2. Skallet laster `wsock32.dll` fra spillmappen. Det er vår fil: den sender alle nettverkskall videre til Windows.
+3. Vår fil laster seg selv inn i spillprosessen (`CreateRemoteThread` + `LoadLibrary`).
 
-Ingen filer på disk endres. I minnet skrives tre ting: spillklokkas multiplikator under lasting, hvor bildet
-ligger i vinduet (for musetreff), og spillets to flagg for bildeventing (`mWaitForVSync` = 1, `mSoftVSyncWait` = 0).
-Spillet lagrer selv `WaitForVSync=1` i registeret når det avsluttes. I tillegg endres 24 byte (Nights: 26) i spillets
-kode i minnet, slik at sjekken «er pekeren i vinduet?» bruker hele vinduet og ikke bare 800x600 øverst til venstre
-(uten det kunne man ikke skyte i det store vinduet).
-DLL-en kjenner igjen spillet på PE-hodet til den utpakkede exe-en (tidsstempel og størrelse) og tar adressene fra en
-tabell per spill. Alt sjekkes før det skrives (kodebytene, at flaggene er 0/1, at multiplikatoren står på 1,0); i en
-ukjent versjon letes det etter koden med et bytemønster, og det som ikke finnes sikkert, hoppes over med en linje i loggen.
-`src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
+Inne i spillet gjør den dette:
 
-Notater fra analysen av Peggle Nights (Steam): samme motor og samme DRM-skall. Den indre exe-en (tidsstempel
-`48dc3b3e`) har samme SexyAppBase-oppsett som Deluxe 1.01, men er kompilert uten rammepeker, så koden for
-pekersjekken ser annerledes ut (`0x54b131`). Se tabellen i `CLAUDE.md`.
+- **Leser kontrolleren** med XInput.
+- **Leser spillets egen liste over knapper** fra minnet (SexyApp-motorens widgettre, med klassenavn fra RTTI) og
+  flytter pekeren dit. I et brett regner den ut et punkt på en sirkel rundt kanonen, og spillet sikter mot pekeren.
+- **Tar over spillets siste «vis bildet»-kall** (DirectDraw Blt), kopierer det ferdige 800x600-bildet og tegner det
+  selv med Direct3D 11:
+  - oppskalert
+  - med uskarpe sider
+  - med ramme og knappehint
+  - Står spillet stille (for eksempel i pausemenyen tegner det bare to bilder i sekundet), viser en egen tråd det
+    siste bildet på nytt, så rammen og hintene fortsatt beveger seg jevnt.
+- **Kjører spillklokka 20 ganger raskere** mens lasteskjermen står. Lastingen venter på klokka, ikke på arbeid.
 
-Notater fra analysen av Peggle Deluxe (Steam):
-- Den egentlige spill-exe-en ligger som en PE-fil i overlay-dataene til `Peggle.exe` (offset `0x1c5000 + 0x1a2`).
-  Det er ingen SteamStub, men spillet må startes fra Steam.
-- I fullskjerm er vinduet like stort som skjermen, og bildet ligger sentrert i 4:3. `Stretch=1` i ini-filen er for
-  oppsett der bildet strekkes ut.
-- Kanonkoden ligger i `Gun.cpp`, rundt `0x477c00–0x484300` i den indre exe-en. Vinkelen regnes
-  ut med `_CIatan2` (`0x59e56a`).
+Ingen filer på disk endres. I minnet endrer den:
+
+- noen få av spillets egne verdier: spillklokkas fart under lasting, hvor bildet ligger i vinduet, og spillets to
+  flagg for bildeventing
+- 24 byte av spillets kode (26 i Nights), slik at sjekken «er pekeren i vinduet?» gjelder hele vinduet
+
+Alt sjekkes før det skrives, og det som ikke stemmer, hoppes over med en linje i loggen. DLL-en kjenner igjen hvert
+spill på exe-ens PE-hode. I en ukjent versjon leter den etter koden med et bytemønster, eller lar det være.
+
+Utviklernotater, adresser og testresultater står i `CLAUDE.md`.
+
+## Bygge
+
+- **Windows:** `.\build.ps1`. Den bruker zig som C-kompilator fra en lokal `.venv`. Resultatet er `build\wsock32.dll`.
+  `.\build.ps1 -Install` kopierer den til spillmappen (spillet må være lukket).
+- **Mac/Linux:** `make` (krever `mingw-w64`).
+
+DLL-en må være 32-bit. Versjonsnummeret står i `src/version.h` og vises i fila sine egenskaper og øverst i loggen.
+`src/wsock32.def` lages av `tools/gen_def.py`, slik at navn og ordinalnumre stemmer med Windows sin `wsock32.dll`.
+Når en versjon virker, kopieres den til `dist\wsock32.dll`.
