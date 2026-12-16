@@ -4,8 +4,7 @@ Play **Peggle Deluxe** and **Peggle Nights** from Steam with a controller, the w
 Made for the couch: Steam Deck, a Steam Machine, a SteamOS or Bazzite box under the TV, Linux in Big Picture,
 or Windows. No mouse needed.
 
-I made this so we could play Peggle on the TV like we did back in the 360 days. If you want the same, here it is. It's a hobby project: bug reports and ideas are welcome, but I can't
-promise fixes. — Kay
+I made this so we could play it on the TV like we did in the 360 days.
 
 peggle-pad is one small file (`wsock32.dll`) that goes in the game folder. The game's own files are not changed.
 Remove the file and the game is exactly as before.
