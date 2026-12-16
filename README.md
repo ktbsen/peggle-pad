@@ -56,7 +56,7 @@ From a command line: `powershell -ExecutionPolicy Bypass -File install.ps1 [-Uni
 ### Steam Deck, Steam Machine, SteamOS, Bazzite and other Linux
 
 First, in Steam, **start each game once** and quit it. That creates the game's Proton folder. Then install in one
-of two ways.
+of three ways.
 
 #### Option A: in Desktop Mode
 
@@ -101,6 +101,26 @@ in Game Mode the whole time. Only the game itself must be closed.
 4. Start the game from Steam.
 
 To remove, run `./install.sh --uninstall` the same way.
+
+#### Option C: paste one line into Steam's launch options
+
+No Desktop Mode, no terminal, no other computer. Works in Game Mode on a Steam Deck, Steam Machine or
+SteamOS/Bazzite box. In Steam, open the game's **Properties → General → Launch options** and paste:
+
+```
+curl -fsL -o wsock32.tmp https://github.com/ktbsen/peggle-pad/releases/latest/download/wsock32.dll && mv wsock32.tmp wsock32.dll; WINEDLLOVERRIDES="wsock32=n,b" %command%
+```
+
+Do it for each game, then press Play. Tip for the Steam Deck: send the line to yourself in a Steam chat and copy it
+from there, instead of typing it on the on-screen keyboard.
+
+What it does: each time the game starts, it downloads the latest `wsock32.dll` from this project's GitHub releases
+into the game folder, then starts the game with Proton told to use it. So:
+
+- It needs internet when the game starts. Without it the game still starts, with the copy it got last time.
+- It always gets the newest release, so updates come by themselves.
+- The download is public. No GitHub account or login is needed.
+- To remove: clear the launch options. The file stays in the game folder but is no longer used.
 
 If the controller moves a mouse pointer instead of playing, pick the **Gamepad** template in the game's controller
 settings in Steam.
