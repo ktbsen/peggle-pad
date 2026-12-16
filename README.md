@@ -1,11 +1,15 @@
 # peggle-pad
 
-Kontrollerstøtte for Peggle Deluxe (og senere Peggle Nights) på PC, slik den var på Xbox 360.
-Det er en `wsock32.dll` som legges ved siden av `Peggle.exe`. Spillfilene endres ikke.
+Kontrollerstøtte for Peggle Deluxe og Peggle Nights på PC, slik den var på Xbox 360.
+Det er en `wsock32.dll` som legges ved siden av `Peggle.exe` (Deluxe) eller `PeggleNights.exe` (Nights).
+Spillfilene endres ikke. Samme DLL virker i begge spillene.
 
 ## Status
 
-- **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe, Steam). Ikke testet på Steam-boksen ennå.
+- **Nivå 1, spilling:** virker på Windows (testet i fullskjerm på Peggle Deluxe og Peggle Nights, Steam). Ikke testet på Steam-boksen ennå.
+- **Peggle Nights** (16.12.2026): gått gjennom med virtuell kontroller: tittel, hovedmeny, spillerbytte og nytt navn,
+  Options, hjelp, Stats og troférommet, Adventure inn i brett, sikt, skudd, X, pause, Level Complete, Quick Play,
+  Duel og Quit (se tabellen i `CLAUDE.md`). Rask lasting, egen visning og bildetakt virker som i Deluxe.
 - **Nivå 2, menynavigasjon** fra knapp til knapp: gått gjennom skjerm for skjerm med virtuell kontroller
   (se tabellen i `CLAUDE.md`): Adventure, Quick Play, Duel, spillerdialogene, navn, Options, hjelp, Quit.
 - **Kontroller-UI i selve bildet:** en myk, glødende ramme som glir til knappen du velger, og knappehint med
@@ -59,7 +63,7 @@ Oppsettet følger konsollversjonen (hentet fra spillhjelpen til Peggle 2 på Xbo
 ## Installere
 
 1. Bruk den ferdige `dist/wsock32.dll`, eller bygg selv (se under).
-2. Kopier `wsock32.dll` til spillmappen, ved siden av `Peggle.exe`.
+2. Kopier `wsock32.dll` til spillmappen, ved siden av `Peggle.exe` (Deluxe) eller `PeggleNights.exe` (Nights).
 3. **Windows:** Start spillet som vanlig fra Steam.
 4. **Steam-boksen (Proton):** Sett startvalget i Steam til
    `WINEDLLOVERRIDES="wsock32=n,b" %command%`
@@ -90,8 +94,8 @@ Begge gir `build/wsock32.dll`. DLL-en må være 32-bit.
 
 ## Slik virker det
 
-`Peggle.exe` er bare et DRM-skall fra PopCap. Det pakker ut det egentlige spillet til
-`C:\ProgramData\PopCap Games\Peggle\popcapgame1.exe` og kjører det derfra. En DLL i spillmappen lastes derfor
+`Peggle.exe` (og `PeggleNights.exe`) er bare et DRM-skall fra PopCap. Det pakker ut det egentlige spillet til
+`C:\ProgramData\PopCap Games\Peggle\popcapgame1.exe` (Nights: `...\PeggleNights\popcapgame1.exe`) og kjører det derfra. En DLL i spillmappen lastes derfor
 bare av skallet, ikke av spillet. Skallet importerer `wsock32.dll` (etter ordinalnummer), og den tar Windows fra
 spillmappen. Vår `wsock32.dll` sender alle nettverkskall videre til `ws2_32.dll`, og laster så seg selv inn i
 spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette (`src/pad.c`, `src/present.c`):
@@ -109,10 +113,17 @@ spillprosessen (`CreateRemoteThread` + `LoadLibrary`). Der inne gjør den dette 
 
 Ingen filer på disk endres. I minnet skrives tre ting: spillklokkas multiplikator under lasting, hvor bildet
 ligger i vinduet (for musetreff), og spillets to flagg for bildeventing (`mWaitForVSync` = 1, `mSoftVSyncWait` = 0).
-Spillet lagrer selv `WaitForVSync=1` i registeret når det avsluttes. I tillegg endres 24 byte i spillets
+Spillet lagrer selv `WaitForVSync=1` i registeret når det avsluttes. I tillegg endres 24 byte (Nights: 26) i spillets
 kode i minnet, slik at sjekken «er pekeren i vinduet?» bruker hele vinduet og ikke bare 800x600 øverst til venstre
 (uten det kunne man ikke skyte i det store vinduet).
+DLL-en kjenner igjen spillet på PE-hodet til den utpakkede exe-en (tidsstempel og størrelse) og tar adressene fra en
+tabell per spill. Alt sjekkes før det skrives (kodebytene, at flaggene er 0/1, at multiplikatoren står på 1,0); i en
+ukjent versjon letes det etter koden med et bytemønster, og det som ikke finnes sikkert, hoppes over med en linje i loggen.
 `src/wsock32.def` lages av `tools/gen_def.py` fra den ekte `wsock32.dll`, slik at navn og ordinalnumre stemmer.
+
+Notater fra analysen av Peggle Nights (Steam): samme motor og samme DRM-skall. Den indre exe-en (tidsstempel
+`48dc3b3e`) har samme SexyAppBase-oppsett som Deluxe 1.01, men er kompilert uten rammepeker, så koden for
+pekersjekken ser annerledes ut (`0x54b131`). Se tabellen i `CLAUDE.md`.
 
 Notater fra analysen av Peggle Deluxe (Steam):
 - Den egentlige spill-exe-en ligger som en PE-fil i overlay-dataene til `Peggle.exe` (offset `0x1c5000 + 0x1a2`).
