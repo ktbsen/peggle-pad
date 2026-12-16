@@ -135,6 +135,23 @@ Works with native Steam and the Flatpak version, and with games in any Steam lib
 If the controller moves a mouse pointer instead of playing, pick the **Gamepad** template in the game's controller
 settings in Steam.
 
+### Peggle World of Warcraft Edition
+
+peggle-pad also works in **Peggle World of Warcraft Edition**, PopCap's free download from 2009. It is not on
+Steam, and it comes as a `PeggleWoWSetup.exe` installer.
+
+1. Get the game files out of the installer. On Windows, run it. On Linux you can skip the installer: it is a
+   program with a cabinet archive (`MSCF`) at the end. Cut it out and unpack it, for example
+   `tail -c +393225 PeggleWoWSetup.exe > wow.cab && bsdtar -xf wow.cab`. The game is in
+   `files/Peggle World of Warcraft Edition`. Copy that folder somewhere without spaces in the path,
+   for example `~/Games/PeggleWoW`.
+2. Put `wsock32.dll` next to `PeggleWoW.exe`.
+3. In Steam: **Add a Non-Steam Game** → `PeggleWoW.exe`. In its properties, set **Compatibility** to a Proton
+   version and set the launch options to `WINEDLLOVERRIDES="wsock32=n,b" %command%`.
+
+This game has no DRM shell: `PeggleWoW.exe` is the game itself, and it loads peggle-pad directly. The install
+scripts don't know about it, so do these steps by hand.
+
 ### Check that it works
 
 Start the game with the controller connected. A `peggle-pad.log` appears in the game folder, and it says

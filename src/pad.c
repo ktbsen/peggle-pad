@@ -1,5 +1,6 @@
 /*
- * peggle-pad: gamepad (XInput) controls for Peggle Deluxe / Peggle Nights.
+ * peggle-pad: gamepad (XInput) controls for Peggle Deluxe / Peggle Nights /
+ * Peggle World of Warcraft Edition.
  *
  * Built as wsock32.dll and placed next to Peggle.exe.
  *
@@ -467,6 +468,10 @@ static const BUILD g_builds[] = {
     /* the mouse-area code: Deluxe 0x52cafc (ebp frame), Nights 0x54b131 (esp frame) */
     { "Peggle Deluxe 1.01 (Steam)", 0x469b8aa5, 0x2f1000, 0x12cafc, 0x344, 0x5c8, 0x490 },
     { "Peggle Nights (Steam)",      0x48dc3b3e, 0x36e000, 0x14b131, 0x344, 0x5c8, 0x490 },
+    /* Peggle World of Warcraft Edition (free PopCap download, no DRM shell):
+       mUpdateMultiplier seen at app+0x490 on the Steam box. The mouse-area code
+       is left to the search and the frame pacing fields alone: not checked yet */
+    { "Peggle World of Warcraft Edition", 0x4a3be92f, 0x35c000, 0, 0x344, 0, 0x490 },
 };
 static const BUILD g_unknown_build = { "unknown build", 0, 0, 0, 0x344, 0, 0 };
 static const BUILD *g_build = &g_unknown_build;
@@ -880,6 +885,23 @@ static void remember_focus(const TARGET *t, DWORD ms)
     for (i = 0; i < 8; i++) if (same_widget(&g_mem[i], t)) break;
     if (i == 8) { memmove(g_mem + 1, g_mem, 7 * sizeof *g_mem); memmove(g_mem_ms + 1, g_mem_ms, 7 * sizeof *g_mem_ms); i = 0; }
     g_mem[i] = *t; g_mem_ms[i] = ms;
+}
+
+/* [debug] LogTargets=1: every selectable widget, each time a screen's start
+   button is chosen */
+static void log_targets(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        char ini[MAX_PATH];
+        lstrcpyA(ini, g_dir);
+        lstrcatA(ini, "peggle-pad.ini");
+        on = GetPrivateProfileIntA("debug", "LogTargets", 0, ini);
+    }
+    if (!on) return;
+    for (int i = 0; i < g_ntargets; i++)
+        logf_("ui:   target %d '%s' (%d,%d %dx%d) class %d", i, g_targets[i].label, g_targets[i].x, g_targets[i].y,
+              g_targets[i].w, g_targets[i].h, widget_class(g_targets[i].ptr));
 }
 
 static int start_target(DWORD ms)
@@ -1523,7 +1545,10 @@ static DWORD WINAPI pad_thread(LPVOID unused)
                        build up over a few frames, so follow along until the
                        player moves. */
                     ft = &g_targets[start_target(ms)];
-                    if (ft->ptr != focus) logf_("ui: start on '%s' (%d,%d %dx%d)", ft->label, ft->x, ft->y, ft->w, ft->h);
+                    if (ft->ptr != focus) {
+                        logf_("ui: start on '%s' (%d,%d %dx%d)", ft->label, ft->x, ft->y, ft->w, ft->h);
+                        log_targets();
+                    }
                     focus = ft->ptr;
                     auto_focus = 1;
                 }
@@ -1870,6 +1895,15 @@ static DWORD WINAPI shell_thread(LPVOID unused)
    WaitForVSync (the game saves 1 at exit while we run it). install.ps1
    records them at install time already; this covers a manual copy. Values
    that are recorded are never overwritten. */
+/* The game's own settings key. The Steam games keep theirs under
+   Software\Steam\<exe name>; Peggle World of Warcraft Edition (a free
+   PopCap download, no DRM shell) under Software\PopCap\PeggleWoW. */
+static void game_reg_key(const char *game, char *key)
+{
+    if (!lstrcmpiA(game, "PeggleWoW")) wsprintfA(key, "Software\\PopCap\\%s", game);
+    else wsprintfA(key, "Software\\Steam\\%s", game);
+}
+
 static void record_original(const char *game, const char *value)
 {
     char key[128], orig[64];
@@ -1880,7 +1914,7 @@ static void record_original(const char *game, const char *value)
         return;
     wsprintfA(orig, "Orig%s", value);
     if (RegQueryValueExA(dst, orig, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
-        wsprintfA(key, "Software\\Steam\\%s", game);
+        game_reg_key(game, key);
         had = RegOpenKeyExA(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE, &src) == ERROR_SUCCESS;
         if (had) {
             had = RegQueryValueExA(src, value, NULL, &type, (BYTE*)&v, &n) == ERROR_SUCCESS && type == REG_DWORD;
@@ -1904,7 +1938,8 @@ static void force_windowed(const char *shell_exe)
     lstrcpynA(name, shell_exe, sizeof name);
     dot = strrchr(name, '.');
     if (dot) *dot = 0;
-    if (lstrcmpiA(name, "Peggle") && lstrcmpiA(name, "PeggleNights")) return;   /* not a game we know */
+    if (lstrcmpiA(name, "Peggle") && lstrcmpiA(name, "PeggleNights") && lstrcmpiA(name, "PeggleWoW"))
+        return;   /* not a game we know */
     record_original(name, "ScreenMode");
     record_original(name, "WaitForVSync");
     if (running_under_wine() && !GetPrivateProfileIntA("debug", "WinePresenter", 0, ini)) {
@@ -1917,7 +1952,7 @@ static void force_windowed(const char *shell_exe)
            game's own setting is left alone there. */
         char gs[8];
         if (!GetEnvironmentVariableA("GAMESCOPE_WAYLAND_DISPLAY", gs, sizeof gs)) return;
-        wsprintfA(key, "Software\\Steam\\%s", name);
+        game_reg_key(name, key);
         if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
             RegSetValueExA(k, "ScreenMode", 0, REG_DWORD, (const BYTE*)&zero, sizeof zero);
             RegCloseKey(k);
@@ -1933,7 +1968,7 @@ static void force_windowed(const char *shell_exe)
             !SearchPathA(NULL, "d3d11.dll", NULL, MAX_PATH, p, &fp) ||
             !SearchPathA(NULL, "d3dcompiler_47.dll", NULL, MAX_PATH, p, &fp)) return;
     }
-    wsprintfA(key, "Software\\Steam\\%s", name);   /* Peggle, PeggleNights */
+    game_reg_key(name, key);
     if (RegOpenKeyExA(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
         RegSetValueExA(k, "ScreenMode", 0, REG_DWORD, (const BYTE*)&zero, sizeof zero);
         RegCloseKey(k);
@@ -1977,6 +2012,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         if (!_strnicmp(base, "popcapgame", 10)) {
             g_in_game = 1;
             CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);     /* inside the game */
+        } else if (!lstrcmpiA(base, "PeggleWoW.exe")) {
+            /* Peggle World of Warcraft Edition has no DRM shell: PeggleWoW.exe
+               is the game and imports wsock32 itself, so we are already inside.
+               DllMain runs before the game reads its settings. */
+            g_in_game = 1;
+            force_windowed(base);
+            steam_overlay_env();
+            CreateThread(NULL, 0, pad_thread, NULL, 0, NULL);
         } else {
             force_windowed(base);
             steam_overlay_env();
