@@ -9,6 +9,25 @@ cmd = sys.argv[1:] or ["addr"]
 sys.argv = [sys.argv[0], "none"]
 from wtree import *
 
+# Fields that differ between the games (GAME comes from the window title, see wtree.py)
+#   ball in play: Deluxe 1.01 Board+0x1a4 (dword 1), Nights Board+0x774 (dword > 0, balls on the board;
+#                 it drops back about 0.7 s before the shot's score is added)
+#   LogicMgr: found by its class name (Deluxe Board+0x154, Nights Board+0x720)
+#   orange pegs left: LogicMgr+0x360 (Deluxe), LogicMgr+0x414 (Nights)
+ORANGE_LEFT = 0x414 if GAME == "nights" else 0x360
+
+def ball_in_play(b):
+    if GAME == "nights":
+        v = r32(b + 0x774)
+        return bool(v and 0 < v < 10)
+    return r32(b + 0x1a4) == 1
+
+def logic_mgr(b):
+    for off in range(0, 0x1000, 4):
+        v = r32(b + off)
+        if v and v > 0x10000 and cls(v) == "LogicMgr@Sexy": return v
+    return None
+
 def find_board():
     wm = r32(app + 0x320)
     def walk(wd, depth):

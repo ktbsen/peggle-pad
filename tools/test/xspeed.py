@@ -1,6 +1,6 @@
 """Does holding X speed the ball up? Fires (A), then samples the Board while the ball is in play,
 with X released and held in turn, and prints the growth rate of the Board's steadily growing counters
-per phase. Also prints how long the ball was in play (Board+0x1a4 is 1 while a ball is in play).
+per phase. Also prints how long the ball was in play (board.ball_in_play).
   xspeed.py ORDER   ORDER e.g. "nx" = 1.5 s without X, then 1.5 s with X ("xn" the other way round)
 The game must be in the foreground (f.ps1 with no steps, or run after it)."""
 import struct, sys, time, io, contextlib
@@ -14,7 +14,7 @@ pad = vg.VX360Gamepad(); time.sleep(1.5)
 X = vg.XUSB_BUTTON.XUSB_GAMEPAD_X; A = vg.XUSB_BUTTON.XUSB_GAMEPAD_A
 pad.press_button(A); pad.update(); time.sleep(0.1); pad.release_button(A); pad.update()
 t_shot = time.time()
-while board.r32(b + 0x1a4) != 1 and time.time() - t_shot < 3: time.sleep(0.005)
+while not board.ball_in_play(b) and time.time() - t_shot < 3: time.sleep(0.005)
 t_in = time.time()
 time.sleep(0.4)
 phases = []
@@ -28,7 +28,7 @@ for ph in order:
         s.append((time.time(), board.rd(b, size))); time.sleep(0.02)
     phases.append((ph, s))
 pad.release_button(X); pad.update()
-while board.r32(b + 0x1a4) == 1 and time.time() - t_in < 30: time.sleep(0.005)
+while board.ball_in_play(b) and time.time() - t_in < 30: time.sleep(0.005)
 print(f"ball in play {time.time() - t_in:.2f} s (order {order})")
 for off in range(0, size, 4):
     rates = []

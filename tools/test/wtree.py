@@ -1,4 +1,4 @@
-﻿"""Explore the widget tree of the running game (read-only). Usage: wtree.py [app|tree|raw ADDR N]"""
+"""Explore the widget tree of the running game (read-only). Usage: wtree.py [app|tree|raw ADDR N]"""
 import ctypes, struct, sys
 from ctypes import wintypes as w
 k = ctypes.WinDLL("kernel32", use_last_error=True); u = ctypes.WinDLL("user32", use_last_error=True)
@@ -6,6 +6,8 @@ u.FindWindowW.restype = w.HWND; u.GetWindowLongPtrW.restype = ctypes.c_longlong;
 k.OpenProcess.restype = w.HANDLE
 k.ReadProcessMemory.argtypes = [w.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
 hwnd = u.FindWindowW("MainWindow", None); pid = w.DWORD(); u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+_title = ctypes.create_unicode_buffer(128); u.GetWindowTextW(hwnd, _title, 128)
+GAME = "nights" if "Nights" in _title.value else "deluxe"   # which game is running (by window title)
 hp = k.OpenProcess(0x0410, False, pid.value)
 def rd(a, n):
     b = ctypes.create_string_buffer(n); got = ctypes.c_size_t()
