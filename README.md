@@ -54,7 +54,7 @@ described below, so you know what they do before you run them.
 1. In Steam, right-click the game → **Manage → Browse local files**. A folder with `Peggle.exe` (or
    `PeggleNights.exe`) opens.
 2. Copy `wsock32.dll` into that folder.
-3. Start the game from Steam.
+3. Connect your controller and start the game from Steam.
 
 Do the same for the other game if you have both. That's all.
 
@@ -84,7 +84,7 @@ In Steam, open the game's **Properties → General → Launch options** and past
 curl -fsL -o wsock32.tmp https://github.com/ktbsen/peggle-pad/releases/latest/download/wsock32.dll && mv wsock32.tmp wsock32.dll; WINEDLLOVERRIDES="wsock32=n,b" %command%
 ```
 
-Do it for each game, then press Play. Works in Game Mode. Tip for the Steam Deck: send the line to yourself in a
+Do it for each game, connect your controller and press Play. Works in Game Mode. Tip for the Steam Deck: send the line to yourself in a
 Steam chat and copy it from there.
 
 What the line does: each time the game starts, it downloads the latest `wsock32.dll` from this project's GitHub
@@ -105,7 +105,7 @@ releases into the game folder (`curl ... && mv ...`), then starts the game with 
    WINEDLLOVERRIDES="wsock32=n,b" %command%
    ```
 
-4. Switch back to Game Mode and start the game.
+4. Switch back to Game Mode, connect your controller and start the game.
 
 #### 3. With the script (in Desktop Mode, or over SSH)
 
