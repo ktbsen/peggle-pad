@@ -116,8 +116,12 @@ peggle-pad husker de opprinnelige verdiene i `HKCU\Software\peggle-pad`. Den nø
    - **Eller i Steam:** Egenskaper → Startvalg: `WINEDLLOVERRIDES="wsock32=n,b" %command%`
 4. Start spillet. Det virker hvis `peggle-pad.log` dukker opp i spillmappen og viser `pad: controller connected`.
 
-Den egne visningen (`Presenter=1`) startet uten feil under gamescope. Ser bildet rart ut, sett `Presenter=0` i
-`peggle-pad.ini`: gamescope skalerer selv.
+**På Steam-boksen slår peggle-pad selv av den egne visningen og hintvinduet** (loggen sier
+`running under Wine/Proton`). Gamescope skalerer spillets eget bilde. Du får kontroll, rask lasting og trygge
+startknapper, men ikke de uskarpe sidene, knappehintene eller den lysende rammen. Grunnen:
+
+- Den egne visningen fikk gamescope til å krasje på grafikkortet, og hele TV-økten startet på nytt.
+- Hintvinduet viste seg som en ugjennomsiktig blå flate over hele spillet.
 
 ## Feilsøking
 

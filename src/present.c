@@ -28,7 +28,7 @@
 /* ---------- finding the game's surfaces ---------- */
 
 /* DDInterface holds its DirectDraw surfaces as plain COM pointers. They are
-   the pointers whose vtable lies inside ddraw.dll, in this order: primary,
+   three pointers in a row with the same vtable inside ddraw.dll: primary,
    secondary (the finished picture), draw surface (being drawn into).
    Peggle Deluxe 1.01: +0x60, +0x64, +0x68. */
 static int find_surfaces(DWORD out[3])
@@ -43,12 +43,22 @@ static int find_surfaces(DWORD out[3])
     nt = (IMAGE_NT_HEADERS*)((BYTE*)dd + dos->e_lfanew);
     lo = (DWORD)(UINT_PTR)dd;
     hi = lo + nt->OptionalHeader.SizeOfImage;
-    for (int i = 0; i < (int)(sizeof buf / 4) && n < 3; i++) {
-        DWORD vt = 0;
-        if (buf[i] < 0x10000 || (buf[i] & 3) || !rd(buf[i], &vt, 4)) continue;
-        if (vt >= lo && vt < hi) out[n++] = buf[i];
+    /* Three pointers in a row with one and the same ddraw vtable. Under Wine
+       the DirectDraw and Direct3D objects just before them (+0x58, +0x5c)
+       have their vtables in ddraw.dll too; on Windows Steam's overlay wraps
+       those two, so a plain "first three" happened to work there. */
+    for (int i = 0; i + 2 < (int)(sizeof buf / 4); i++) {
+        DWORD vt[3] = { 0, 0, 0 };
+        int ok = 1;
+        for (int j = 0; j < 3 && ok; j++)
+            ok = buf[i + j] >= 0x10000 && !(buf[i + j] & 3) && rd(buf[i + j], &vt[j], 4) &&
+                 vt[j] >= lo && vt[j] < hi && vt[j] == vt[0];
+        if (ok) {
+            for (int j = 0; j < 3; j++) out[n++] = buf[i + j];
+            return n;
+        }
     }
-    return n;
+    return 0;
 }
 
 /* ---------- shaders ---------- */

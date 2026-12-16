@@ -187,6 +187,14 @@ static struct {
     int    debug_lose_s, debug_rebuild_fails;   /* test: lose the device after N s / let N rebuilds fail */
 } cfg;
 
+
+/* Wine (and Proton) exports wine_get_version from its ntdll. */
+static int running_under_wine(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != NULL;
+}
+
 static void load_config(void)
 {
     char ini[MAX_PATH], buf[64];
@@ -288,6 +296,19 @@ static void load_config(void)
        then let that many rebuilds fail (the presenter must keep trying) */
     cfg.debug_lose_s     = GetPrivateProfileIntA("debug", "LoseDevice", 0, ini);
     cfg.debug_rebuild_fails = GetPrivateProfileIntA("debug", "RebuildFails", 0, ini);
+    if (running_under_wine() && !GetPrivateProfileIntA("debug", "WinePresenter", 0, ini) && (cfg.presenter || cfg.overlay)) {
+        /* Steam box (Proton under gamescope), 16.12.2026: our Direct3D 11
+           swap chain on the game window made gamescope itself fault on the GPU
+           (amdgpu page fault in gamescope-xwm, then a hard GPU reset that took
+           the whole TV session down). The layered hint window is shown by
+           gamescope as an opaque full-screen window over the game. Both off;
+           gamescope scales the game's own picture. [debug] WinePresenter=1
+           keeps the ini values, for testing only. */
+        logf_("config: running under Wine/Proton, own picture and hint window off (Presenter=%d Overlay=%d in the ini)",
+              cfg.presenter, cfg.overlay);
+        cfg.presenter = 0;
+        cfg.overlay = 0;
+    }
     logf_("config: presenter=%d borderless=%d vsync=%d overlay=%d hidecursor=%d loadspeed=%.0f realcursor=%d stretch=%d "
           "cannon=(%.0f,%.0f) radius=%.0f deadzone=%.2f%s",
           cfg.presenter, cfg.borderless, cfg.vsync, cfg.overlay, cfg.hide_cursor, cfg.load_speed, cfg.move_real_cursor,
@@ -1861,6 +1882,7 @@ static void force_windowed(const char *shell_exe)
     record_original(name, "ScreenMode");
     record_original(name, "WaitForVSync");
     if (!GetPrivateProfileIntA("pad", "Presenter", 1, ini)) return;
+    if (running_under_wine() && !GetPrivateProfileIntA("debug", "WinePresenter", 0, ini)) return;   /* see load_config */
     {
         /* Without Direct3D 11 the presenter cannot run: leave the game's own
            screen mode alone then (SearchPath: no loading inside DllMain) */
