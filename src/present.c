@@ -466,18 +466,22 @@ static int hud_items(int kind, HUDITEM *it)
 {
     int n = 0;
 #define ADD(g, s) (it[n].glyph = (g), it[n].label = (s), n++)
+#define T(en, no) (cfg.norwegian ? (no) : (en))
     if (kind & HUD_GAME) {
-        ADD(GL_LSTICK, "Sikt"); ADD(GL_A, "Skyt"); ADD(GL_X, "Hurtig");
-        ADD(GL_LT, "Finsikt"); ADD(GL_LBRB, "Sm\xe5 steg"); ADD(GL_START, "Pause");
+        ADD(GL_LSTICK, T("Aim", "Sikt")); ADD(GL_A, T("Shoot", "Skyt")); ADD(GL_X, T("Fast", "Hurtig"));
+        ADD(GL_LT, T("Fine aim", "Finsikt")); ADD(GL_LBRB, T("Small steps", "Sm\xe5 steg")); ADD(GL_START, "Pause");
     } else if (kind & HB_EDIT) {
-        ADD(GL_DPAD, "Opp/ned: bokstav"); ADD(GL_DPAD, "H\xf8yre: ny, venstre: slett"); ADD(GL_A, "Ferdig");
-        if (kind & HB_BACK) ADD(GL_B, "Avbryt");
+        ADD(GL_DPAD, T("Up/down: letter", "Opp/ned: bokstav"));
+        ADD(GL_DPAD, T("Right: add, left: delete", "H\xf8yre: ny, venstre: slett"));
+        ADD(GL_A, T("Done", "Ferdig"));
+        if (kind & HB_BACK) ADD(GL_B, T("Cancel", "Avbryt"));
     } else {
-        ADD(GL_DPAD, "Flytt"); ADD(GL_A, "Velg");
-        if (kind & HB_PAGER) ADD(GL_LBRB, "Bla");
-        if (kind & HB_BACK) ADD(GL_B, "Tilbake");
-        if (kind & HB_MENU) ADD(GL_START, "Meny");
+        ADD(GL_DPAD, T("Move", "Flytt")); ADD(GL_A, T("Select", "Velg"));
+        if (kind & HB_PAGER) ADD(GL_LBRB, T("Page", "Bla"));
+        if (kind & HB_BACK) ADD(GL_B, T("Back", "Tilbake"));
+        if (kind & HB_MENU) ADD(GL_START, T("Menu", "Meny"));
     }
+#undef T
 #undef ADD
     return n;
 }

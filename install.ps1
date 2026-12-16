@@ -1,12 +1,12 @@
-﻿# peggle-pad: installerer eller fjerner kontrollerstøtten i Peggle Deluxe og Peggle Nights (Steam).
+﻿# peggle-pad: installs or removes controller support in Peggle Deluxe and Peggle Nights (Steam).
 #
-#   install.cmd                  installer (dobbeltklikk)
-#   install.cmd -Uninstall       fjern igjen
+#   install.cmd                  install (double-click)
+#   install.cmd -Uninstall       remove again
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-Uninstall] [-Force] [-NoPause]
 #
-# -Force: skriv over en fremmed wsock32.dll uten å spørre (den blir lagt til side som wsock32.dll.peggle-pad-backup).
-# Endrer aldri spillets egne filer. Rører bare wsock32.dll, peggle-pad.ini og peggle-pad.log i spillmappen,
-# og (ved avinstallering) ScreenMode og WaitForVSync i spillets registernøkkel.
+# -Force: replace another wsock32.dll without asking (it is kept as wsock32.dll.peggle-pad-backup).
+# Never changes the game's own files. Touches only wsock32.dll, peggle-pad.ini and peggle-pad.log in the game folder,
+# and (on uninstall) ScreenMode and WaitForVSync in the game's registry key.
 param([switch]$Uninstall, [switch]$Force, [switch]$NoPause)
 
 $ErrorActionPreference = 'Stop'
@@ -17,11 +17,11 @@ $games = @(
 
 function Say($t, $c = 'Gray') { Write-Host $t -ForegroundColor $c }
 function Done($code) {
-    if (-not $NoPause) { Write-Host ''; Read-Host 'Trykk Enter for å lukke' | Out-Null }
+    if (-not $NoPause) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
     exit $code
 }
 
-# Er fila vår? Produktnavnet i versjonsressursen er «peggle-pad».
+# Is the file ours? The product name in the version resource is "peggle-pad".
 function Test-Ours($path) {
     try { return (Get-Item $path).VersionInfo.ProductName -eq 'peggle-pad' } catch { return $false }
 }
@@ -29,7 +29,7 @@ function Get-Ver($path) {
     try { return (Get-Item $path).VersionInfo.FileVersion } catch { return '?' }
 }
 
-# Steam-bibliotekene: Steam-mappen fra registeret, og alle «path» i libraryfolders.vdf.
+# Steam libraries: the Steam folder from the registry, and every "path" in libraryfolders.vdf.
 function Get-SteamLibraries {
     $roots = @()
     foreach ($k in 'HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam', 'HKLM:\SOFTWARE\Valve\Steam') {
@@ -53,7 +53,7 @@ function Get-SteamLibraries {
     $libs | Where-Object { Test-Path $_ } | ForEach-Object { (Resolve-Path $_).Path.TrimEnd('\') } | Sort-Object -Unique
 }
 
-# Spillmappen: installdir fra appmanifest_<id>.acf, ellers standardnavnet.
+# Game folder: installdir from appmanifest_<id>.acf, otherwise the default name.
 function Find-Game($g, $libs) {
     foreach ($l in $libs) {
         $dir = Join-Path $l "steamapps\common\$($g.dir)"
@@ -72,8 +72,8 @@ function Test-Running($g) {
     return [bool]$p
 }
 
-# Husk spillets egne verdier før vi har vært der (DLL-en gjør det samme ved første start).
-# 0xffffffff betyr at verdien ikke fantes.
+# Remember the game's own values before we touch them (the DLL does the same on first start).
+# 0xffffffff means the value did not exist.
 function Save-Originals($g) {
     $ours = "HKCU:\Software\peggle-pad\$($g.key)"
     if (-not (Test-Path $ours)) { New-Item $ours -Force | Out-Null }
@@ -98,11 +98,11 @@ function Restore-Originals($g) {
         $val = [int64]($o."Orig$v")
         if ($val -eq -1 -or $val -eq 4294967295) {
             if (Test-Path $steam) { Remove-ItemProperty $steam -Name $v -ErrorAction SilentlyContinue }
-            Say "    ${v}: fjernet (fantes ikke før)"
+            Say "    ${v}: removed (did not exist before)"
         } else {
             if (-not (Test-Path $steam)) { New-Item $steam -Force | Out-Null }
             New-ItemProperty $steam -Name $v -PropertyType DWord -Value $val -Force | Out-Null
-            Say "    $v satt tilbake til $val"
+            Say "    $v set back to $val"
         }
     }
     Remove-Item $ours -Recurse -Force
@@ -113,30 +113,30 @@ function Restore-Originals($g) {
 # ---------------------------------------------------------------------------------------------
 
 Say ''
-Say 'peggle-pad: kontroller i Peggle Deluxe og Peggle Nights' White
+Say 'peggle-pad: controller support for Peggle Deluxe and Peggle Nights' White
 Say ''
 
 $src = Join-Path $PSScriptRoot 'wsock32.dll'
 if (-not (Test-Path $src)) { $src = Join-Path $PSScriptRoot 'dist\wsock32.dll' }
 if (-not $Uninstall) {
     if (-not (Test-Path $src) -or -not (Test-Ours $src)) {
-        Say 'Fant ikke peggle-pad sin wsock32.dll ved siden av installasjonsfila (eller i dist\).' Red
+        Say 'Could not find peggle-pad''s wsock32.dll next to the installer (or in dist\).' Red
         Done 1
     }
-    Say "Versjon: $(Get-Ver $src)"
+    Say "Version: $(Get-Ver $src)"
 }
 
 $libs = @(Get-SteamLibraries)
-if (-not $libs) { Say 'Fant ikke Steam på denne maskinen.' Red; Done 1 }
+if (-not $libs) { Say 'Could not find Steam on this computer.' Red; Done 1 }
 
 $found = 0; $failed = 0; $skipped = 0
 foreach ($g in $games) {
     $dir = Find-Game $g $libs
-    if (-not $dir) { Say "$($g.name): ikke installert, hopper over." DarkGray; continue }
+    if (-not $dir) { Say "$($g.name): not installed, skipping." DarkGray; continue }
     $found++
     Say "$($g.name): $dir" White
     if (Test-Running $g) {
-        Say "    Spillet kjører. Lukk det og prøv igjen." Yellow
+        Say "    The game is running. Close it and try again." Yellow
         $failed++; continue
     }
     $dll = Join-Path $dir 'wsock32.dll'
@@ -145,22 +145,22 @@ foreach ($g in $games) {
 
     if ($Uninstall) {
         if (Test-Path $dll) {
-            if (Test-Ours $dll) { Remove-Item $dll -Force; Say '    wsock32.dll fjernet' Green }
-            else { Say '    wsock32.dll er ikke fra peggle-pad, lar den være' Yellow }
-        } else { Say '    ingen wsock32.dll' DarkGray }
+            if (Test-Ours $dll) { Remove-Item $dll -Force; Say '    wsock32.dll removed' Green }
+            else { Say '    wsock32.dll is not from peggle-pad, leaving it alone' Yellow }
+        } else { Say '    no wsock32.dll' DarkGray }
         $bak = "$dll.peggle-pad-backup"
-        if ((Test-Path $bak) -and -not (Test-Path $dll)) { Move-Item $bak $dll; Say '    den gamle wsock32.dll er lagt tilbake' Green }
-        foreach ($f in $ini, $log) { if (Test-Path $f) { Remove-Item $f -Force; Say "    $(Split-Path $f -Leaf) fjernet" Green } }
+        if ((Test-Path $bak) -and -not (Test-Path $dll)) { Move-Item $bak $dll; Say '    the previous wsock32.dll is back' Green }
+        foreach ($f in $ini, $log) { if (Test-Path $f) { Remove-Item $f -Force; Say "    $(Split-Path $f -Leaf) removed" Green } }
         Restore-Originals $g
         continue
     }
 
     if ((Test-Path $dll) -and -not (Test-Ours $dll)) {
-        Say '    Det ligger allerede en wsock32.dll her som ikke er fra peggle-pad' Yellow
-        Say '    (kanskje en annen modd). Den blir lagt til side som wsock32.dll.peggle-pad-backup.' Yellow
+        Say '    There is already a wsock32.dll here that is not from peggle-pad' Yellow
+        Say '    (maybe another mod). It will be kept as wsock32.dll.peggle-pad-backup.' Yellow
         if (-not $Force) {
-            $a = Read-Host '    Erstatte den? (j/n)'
-            if ($a -notmatch '^[jJyY]') { Say '    Hoppet over.' Yellow; $skipped++; continue }
+            $a = Read-Host '    Replace it? (y/n)'
+            if ($a -notmatch '^[jJyY]') { Say '    Skipped.' Yellow; $skipped++; continue }
         }
         Move-Item $dll "$dll.peggle-pad-backup" -Force
     }
@@ -169,21 +169,21 @@ foreach ($g in $games) {
         Save-Originals $g
         Copy-Item $src $dll -Force
     } catch {
-        Say "    Klarte ikke å kopiere: $($_.Exception.Message)" Red
+        Say "    Could not copy: $($_.Exception.Message)" Red
         $failed++; continue
     }
-    if ($old) { Say "    oppdatert ($old -> $(Get-Ver $dll))" Green } else { Say '    installert' Green }
+    if ($old) { Say "    updated ($old -> $(Get-Ver $dll))" Green } else { Say '    installed' Green }
 }
 
 Say ''
-if (-not $found) { Say 'Fant verken Peggle Deluxe eller Peggle Nights i Steam-bibliotekene.' Red; Done 1 }
-if ($failed) { Say 'Ikke alt gikk. Se over.' Yellow; Done 1 }
-if ($skipped) { Say 'Et spill ble hoppet over (se over). Kjør installasjonen igjen og svar j for å ta det med.' Yellow }
+if (-not $found) { Say 'Found neither Peggle Deluxe nor Peggle Nights in your Steam libraries.' Red; Done 1 }
+if ($failed) { Say 'Not everything worked. See above.' Yellow; Done 1 }
+if ($skipped) { Say 'A game was skipped (see above). Run the installer again and answer y to include it.' Yellow }
 if ($Uninstall) {
-    Say 'Ferdig. Spillene er som før.' Green
+    Say 'Done. The games are as before.' Green
 } else {
-    Say 'Ferdig. Start spillet fra Steam som vanlig, med kontrolleren koblet til.' Green
-    Say 'Innstillinger: peggle-pad.ini i spillmappen (lages ved første start).'
-    Say 'Fjerne igjen: install.cmd -Uninstall'
+    Say 'Done. Start the game from Steam as usual, with the controller connected.' Green
+    Say 'Settings: peggle-pad.ini in the game folder (written on first start).'
+    Say 'To remove: install.cmd -Uninstall'
 }
 Done 0

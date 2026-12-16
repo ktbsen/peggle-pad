@@ -183,6 +183,7 @@ static struct {
     double load_speed;         /* game clock multiplier while the loading screen is up, 1 = off */
     int    overlay;            /* 0 = off, 1 = focus ring and hints, 2 = also when the game is not active */
     int    hide_cursor;        /* 1 = hide the mouse pointer while the controller is in use */
+    int    norwegian;          /* hint language: 1 = Norwegian, 0 = English */
     int    debug_no_d3d;       /* test: behave as if Direct3D 11 were missing */
     int    debug_lose_s, debug_rebuild_fails;   /* test: lose the device after N s / let N rebuilds fail */
 } cfg;
@@ -206,60 +207,63 @@ static void load_config(void)
            settings a player might touch come first. */
         FILE *f = fopen(ini, "w");
         if (f) {
-            fputs("; peggle-pad " PP_VERSION ": innstillinger for kontrollerst\xf8tte i Peggle Deluxe og Peggle Nights.\n"
-                  "; Endre en verdi, lagre fila og start spillet p\xe5 nytt. 1 = p\xe5, 0 = av.\n"
-                  "; Slett fila for \xe5 f\xe5 standardverdiene tilbake (den lages p\xe5 nytt neste gang spillet starter).\n"
-                  "; Loggen fra siste start ligger ved siden av: peggle-pad.log\n"
+            fputs("; peggle-pad " PP_VERSION ": controller support for Peggle Deluxe and Peggle Nights (Steam).\n"
+                  "; Change a value, save the file and restart the game. 1 = on, 0 = off.\n"
+                  "; Delete this file to get the defaults back (it is written again the next time the game starts).\n"
+                  "; The log from the last start is next to it: peggle-pad.log\n"
                   "\n"
                   "[pad]\n"
-                  "; ---------- Bilde ----------\n"
-                  "; Egen visning: skarp oppskalering til hele skjermen, uskarpe sider i stedet for svarte\n"
-                  "; striper, jevn bildeflyt. 0 = spillets eget bilde (foresl\xe5tt p\xe5 Steam-boksen / Steam Deck).\n"
+                  "; ---------- Picture (Windows only; always off on Linux / Steam Deck, where gamescope scales) ----------\n"
+                  "; Own picture: sharp full-screen upscaling, blurred sides instead of black bars, smooth frame rate.\n"
+                  "; 0 = the game's own picture.\n"
                   "Presenter=1\n"
-                  "; Rammel\xf8st vindu like stort som skjermen. 0 = vanlig vindu med st\xf8rrelsen under.\n"
+                  "; Borderless window as large as the screen. 0 = normal window with the size below.\n"
                   "Borderless=1\n"
-                  "; Vindusst\xf8rrelse n\xe5r Borderless=0 (0 = la spillet bestemme).\n"
+                  "; Window size when Borderless=0 (0 = let the game decide).\n"
                   "WindowWidth=0\n"
                   "WindowHeight=0\n"
-                  "; Vent p\xe5 skjermens oppfriskning: jevn bildeflyt uten riving. 0 = av.\n"
+                  "; Wait for the screen refresh: smooth frames without tearing. 0 = off.\n"
                   "VSync=1\n"
                   "\n"
-                  "; ---------- Kontroller-UI ----------\n"
-                  "; Lysende ramme rundt valgt knapp og knappehint med Xbox-symboler. 0 = av.\n"
-                  "Overlay=1\n"
-                  "; Skjul musepekeren mens kontrolleren brukes (den kommer tilbake n\xe5r musa beveges).\n"
+                  "; ---------- Controller UI ----------\n"
+                  "; Glowing frame around the selected button and button hints with Xbox symbols. 0 = off.\n"
+                  "; Needs Presenter=1 (Windows). Off by default: the controller works just as well without it.\n"
+                  "Overlay=0\n"
+                  "; Language of the button hints: auto (from Windows), en or no.\n"
+                  "Language=auto\n"
+                  "; Hide the mouse pointer while the controller is in use (it comes back when the mouse moves).\n"
                   "HideCursor=1\n"
                   "\n"
-                  "; ---------- Annet ----------\n"
-                  "; Hvor mange ganger raskere lasteskjermen g\xe5r. 1 = som originalen.\n"
+                  "; ---------- Other ----------\n"
+                  "; How many times faster the loading screen runs. 1 = as the original.\n"
                   "LoadSpeed=20\n"
-                  "; Steam-overlegget i spillet (Shift+Tab, varsler, Steams FPS-teller). 0 = av, 1 = p\xe5.\n"
+                  "; Steam's in-game overlay drawing (Shift+Tab, notifications, Steam's FPS counter). 0 = off, 1 = on.\n"
                   "SteamOverlay=0\n"
                   "\n"
-                  "; ---------- Sikting (for spesielt interesserte) ----------\n"
-                  "; Hvor fort kanonen dreier med venstre stikke, i grader per sekund.\n"
+                  "; ---------- Aiming ----------\n"
+                  "; How fast the cannon turns with the left stick, in degrees per second.\n"
                   "AimDegPerSec=120\n"
-                  "; Fart mens LT eller RT holdes inne (0.25 = en firedel).\n"
+                  "; Speed while LT or RT is held (0.25 = a quarter).\n"
                   "SlowFactor=0.25\n"
-                  "; Ett trykk p\xe5 LB/RB eller styrekorset, i grader, og farten n\xe5r knappen holdes inne.\n"
+                  "; One press of LB/RB or the D-pad, in degrees, and the speed while the button is held.\n"
                   "StepDeg=0.2\n"
                   "StepRepeatDegPerSec=4\n"
-                  "; Hvor langt stikka m\xe5 f\xf8res f\xf8r den virker (0 til 1).\n"
+                  "; How far the stick must move before it counts (0 to 1).\n"
                   "Deadzone=0.30\n"
-                  "; Fart p\xe5 den frie pekeren med h\xf8yre stikke (spillpiksler per sekund).\n"
+                  "; Speed of the free pointer on the right stick (game pixels per second).\n"
                   "MenuCursorSpeed=700\n"
                   "\n"
-                  "; ---------- Teknisk (trenger normalt ikke endres) ----------\n"
-                  "; Kanonens midtpunkt og avstanden til siktepunktet, i spillets 800x600-koordinater.\n"
+                  "; ---------- Technical (normally left alone) ----------\n"
+                  "; The cannon's centre and the distance to the aim point, in the game's 800x600 coordinates.\n"
                   "CannonX=400\n"
                   "CannonY=80\n"
                   "Radius=260\n"
-                  "; Ytterste vinkler kanonen kan dreies til (0 = rett ned).\n"
+                  "; The furthest the cannon can turn (0 = straight down).\n"
                   "MinAngle=-88\n"
                   "MaxAngle=88\n"
-                  "; Flytt ogs\xe5 den ekte musepekeren (spillet godtar bare klikk n\xe5r den er over vinduet).\n"
+                  "; Also move the real mouse pointer (the game only accepts clicks when it is over the window).\n"
                   "MoveRealCursor=1\n"
-                  "; 1 = bildet strekkes til hele vinduet i stedet for \xe5 beholde 4:3 (bare uten egen visning).\n"
+                  "; 1 = the picture is stretched to the whole window instead of keeping 4:3 (only without Presenter).\n"
                   "Stretch=0\n", f);
             fclose(f);
         }
@@ -279,7 +283,15 @@ static void load_config(void)
     cfg.cursor_speed     = RD("MenuCursorSpeed", "700");
     cfg.move_real_cursor = (int)RD("MoveRealCursor", "1");
     cfg.stretch          = (int)RD("Stretch", "0");
-    cfg.overlay          = (int)RD("Overlay", "1");
+    cfg.overlay          = (int)RD("Overlay", "0");
+    {
+        /* hint language: Language=en / no, otherwise the Windows UI language */
+        char lang[16];
+        GetPrivateProfileStringA("pad", "Language", "auto", lang, sizeof lang, ini);
+        if (!lstrcmpiA(lang, "no") || !lstrcmpiA(lang, "nb") || !lstrcmpiA(lang, "nn")) cfg.norwegian = 1;
+        else if (!lstrcmpiA(lang, "en")) cfg.norwegian = 0;
+        else cfg.norwegian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_NORWEGIAN;
+    }
     cfg.load_speed       = RD("LoadSpeed", "20");
     cfg.presenter        = (int)RD("Presenter", "1");
     cfg.borderless       = (int)RD("Borderless", "1");
@@ -1178,18 +1190,32 @@ static void draw_hints(HDC dc, const HINT *hints, int n, int left, int bottom, d
 
 static void overlay_paint(HWND w)
 {
-    static const HINT menu_hints[] = {
+    static const HINT menu_hints_no[] = {
         { "+", RGB(200, 200, 205), "Flytt" },             /* drawn as a D-pad cross */
         { "A", RGB(120, 200, 60),  "Velg" },
         { "B", RGB(230, 70, 60),   "Tilbake" },
     };
-    static const HINT game_hints[] = {
+    static const HINT game_hints_no[] = {
         { "L", RGB(200, 200, 205), "Sikt" },
         { "A", RGB(120, 200, 60),  "Skyt" },
         { "X", RGB(70, 140, 235),  "Hurtig" },
         { "LT", RGB(200, 200, 205), "Finsikt" },
         { "START", RGB(200, 200, 205), "Pause" },
     };
+    static const HINT menu_hints_en[] = {
+        { "+", RGB(200, 200, 205), "Move" },
+        { "A", RGB(120, 200, 60),  "Select" },
+        { "B", RGB(230, 70, 60),   "Back" },
+    };
+    static const HINT game_hints_en[] = {
+        { "L", RGB(200, 200, 205), "Aim" },
+        { "A", RGB(120, 200, 60),  "Shoot" },
+        { "X", RGB(70, 140, 235),  "Fast" },
+        { "LT", RGB(200, 200, 205), "Fine aim" },
+        { "START", RGB(200, 200, 205), "Pause" },
+    };
+    const HINT *menu_hints = cfg.norwegian ? menu_hints_no : menu_hints_en;
+    const HINT *game_hints = cfg.norwegian ? game_hints_no : game_hints_en;
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(w, &ps);
     RECT cr;
